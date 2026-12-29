@@ -5,6 +5,13 @@
 
 启动后它不占任务栏、不弹主窗口，静静待在右下角托盘：按 **F1** 随时截图、标注、贴图；双击 **Ctrl** 立刻唤出一个极简搜索框找文件、启应用、算算式。
 
+## 下载
+
+- 最新版本：<https://github.com/IAMLUXUE/SnapSeek/releases/latest>
+- 当前版本 **v1.1.0**：<https://github.com/IAMLUXUE/SnapSeek/releases/download/v1.1.0/SnapSeek.exe>
+- v1.1.0 SHA-256：`6288c3614310de744577e6e62a2d19947c36e6f1a7b4655ba7d0085724e62a81`
+- 版本记录见 [`CHANGELOG.md`](CHANGELOG.md)
+
 ---
 
 ## 软件特点
@@ -19,6 +26,18 @@
 - **超轻量单文件**：`dist\SnapSeek.exe` 约 10.7 MB，双击即运行，无需安装 Python 或任何第三方库；数据只写在本机 `%LOCALAPPDATA%\SnapSeek`。
 - **托盘开机自启动**：右键托盘菜单一键勾选/取消开机自启动，写入当前用户注册表，无需管理员权限。
 
+## 界面预览
+
+**F1 截图、标注与选区微调**：拖拽选区后工具条自动贴近选区显示，可继续使用矩形、箭头等工具标注。
+
+![F1 截图与标注界面](docs/screenshots/annotate.png)
+
+**双击 Ctrl 极简搜索**：输入关键词后展开本地结果，支持多关键词空格分隔。
+
+![双击 Ctrl 本地搜索框](docs/screenshots/search.png)
+
+> 截图背景为演示用素材，窗口与工具条为程序真实运行画面。
+
 ---
 
 ## 文件
@@ -26,10 +45,14 @@
 | 文件 | 说明 |
 | --- | --- |
 | `dist\SnapSeek.exe` | 打包好的单文件可执行程序（双击即运行，无需装 Python） |
-| `snapseek.py` | 主程序源码（单文件，约 5400 行） |
+| `snapseek.py` | 主程序源码（单文件，约 5600 行） |
 | `start_snapseek.bat` | 双击后台启动源码版（`pythonw`，不弹黑框） |
 | `snapseek.ico` | 程序图标 |
 | `SnapSeek.spec` | PyInstaller 打包配置 |
+| `CHANGELOG.md` | 版本更新记录 |
+| `docs\screenshots\` | README 界面预览截图 |
+| `.github\workflows\release.yml` | 推送 `v*` 标签或手动触发时自动构建 Windows exe、生成 SHA-256 并发布 Release |
+| `LICENSE` | MIT 许可证 |
 | `README.md` | 本说明文档 |
 
 ## 快速开始
@@ -275,7 +298,11 @@ python snapseek.py --selftest # 组件自检（10 项）
 在项目目录下执行（需安装 PyInstaller）：
 
 ```powershell
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name SnapSeek --icon snapseek.ico snapseek.py
+python -m PyInstaller --noconfirm --clean SnapSeek.spec
 ```
 
-产物位于 `dist\SnapSeek.exe`。
+产物位于 `dist\SnapSeek.exe`。推送 `v*` 标签后，GitHub Actions 会按同样的 `SnapSeek.spec` 自动构建并发布 Release 与 `SHA256SUMS.txt`。
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE) 开源，Copyright (c) 2026 LXT (IAMLUXUE)。
