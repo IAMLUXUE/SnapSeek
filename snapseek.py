@@ -1906,7 +1906,8 @@ class Indexer:
         insert_sql = (
             "INSERT INTO files(parent, name, name_lower, is_dir, size, mtime) VALUES (?,?,?,?,?,?)"
         )
-        dir_mtime_sql = "SELECT mtime FROM dirs WHERE path=?"
+        # 增量扫描先把目录 mtime 一次性读进字典，避免对 5 万多个目录逐个发 SQL 查询
+        dir_mtimes = None if full else dict(conn.execute("SELECT path, mtime FROM dirs"))
 
         while stack:
             d, dm = stack.pop()
@@ -1919,8 +1920,8 @@ class Indexer:
             except OSError:
                 continue
 
-            row = None if full else conn.execute(dir_mtime_sql, (d,)).fetchone()
-            changed = full or row is None or row[0] != dm
+            old_mtime = None if dir_mtimes is None else dir_mtimes.get(d)
+            changed = full or old_mtime is None or old_mtime != dm
 
             if changed:
                 changed_count += 1
@@ -1951,6 +1952,8 @@ class Indexer:
                 if rows:
                     conn.executemany(insert_sql, rows)
                 conn.execute("INSERT OR REPLACE INTO dirs(path, mtime) VALUES (?, ?)", (d, dm))
+                if dir_mtimes is not None:
+                    dir_mtimes[d] = dm
                 est_count += len(rows) - deleted
                 pending_writes += 1
                 now = time.time()
@@ -1993,17 +1996,19 @@ class Indexer:
 
 
 class Searcher:
-    """主线程搜索：优先走内存快照的字节级子串检索（单关键词，毫秒级），
-    多关键词或快照未就绪时走 SQLite instr 兜底；结果带 LRU 缓存，索引数据变更自动失效。"""
+    """主线程搜索：优先走紧凑内存快照（trigram 分桶倒排 + 字节级精确校验），
+    多关键词在快照内按 AND 过滤，未就绪时走 SQLite instr 兜底；结果带 LRU 缓存，索引变更自动失效。"""
 
     CACHE_MAX = 32
     CAND_LIMIT = 800
+    TRIGRAM_BUCKETS = 65536
+    TRIGRAM_MASK = TRIGRAM_BUCKETS - 1
 
     def __init__(self, db_path):
         self.db_path = str(db_path)
         self.conn: sqlite3.Connection | None = None
         self._dv = None            # 上次在主连接上看到的 PRAGMA data_version
-        self._mem = None           # 不可变内存快照：(blob, offs, names, parents, isdirs)
+        self._mem = None           # 紧凑快照：(low_blob, offs, ids, trigram_buckets)
         self._mem_building = False
         self._last_warm = 0.0
         self._cache: dict[tuple[str, int], list] = {}
@@ -2022,6 +2027,8 @@ class Searcher:
             c.execute("PRAGMA temp_store=MEMORY")
             c.execute("SELECT 1 FROM files LIMIT 1").fetchone()
             self.conn = c
+            if self._dv is None:
+                self._dv = c.execute("PRAGMA data_version").fetchone()[0]
         except sqlite3.Error:
             return None
         return self.conn
@@ -2037,10 +2044,25 @@ class Searcher:
                 pass
             self.conn = None
 
-    # ---- 内存快照（后台预载，不阻塞 UI） ----
+    # ---- 紧凑内存快照（后台预载，不阻塞 UI） ----
     def warm_async(self, cooldown: float = 0.8) -> None:
-        """后台线程加载/刷新内存快照；数据正在被索引线程修改时会自动放弃，查询退回 SQL 路径。"""
-        if self._mem_building or time.time() - self._last_warm < cooldown:
+        """后台线程加载/刷新内存快照；已有有效快照时直接复用，不再每次开面板都重建。"""
+        if self._mem_building:
+            return
+        conn = self._ensure()
+        if conn is not None:
+            try:
+                dv = conn.execute("PRAGMA data_version").fetchone()[0]
+            except sqlite3.Error:
+                dv = None
+            if dv != self._dv:
+                self._dv = dv
+                self._cache.clear()
+                self._cache_order.clear()
+                self._mem = None
+        if self._mem is not None:
+            return
+        if time.time() - self._last_warm < cooldown:
             return
         self._mem_building = True
         self._last_warm = time.time()
@@ -2053,43 +2075,72 @@ class Searcher:
         self._build_mem()
 
     def _build_mem(self) -> None:
+        c = None
         try:
             if not os.path.exists(self.db_path):
                 return
+            conn = self._ensure()
+            dv0 = None
+            if conn is not None:
+                try:
+                    dv0 = conn.execute("PRAGMA data_version").fetchone()[0]
+                except sqlite3.Error:
+                    conn = None
             c = sqlite3.connect(self.db_path, timeout=2)
-            try:
-                ver = c.execute("PRAGMA data_version").fetchone()[0]
-                rows = c.execute("SELECT name, name_lower, parent, is_dir FROM files").fetchall()
-                ver2 = c.execute("PRAGMA data_version").fetchone()[0]
-            finally:
-                c.close()
+            ver = c.execute("PRAGMA data_version").fetchone()[0]
+            # 流式读取单列，避免 fetchall() 一次性构造 24 万个 Python 元组；
+            # low_blob 为小写名称按 \n 分隔的整块字节，offs 为每行起始偏移，ids 为数据库行号。
+            cur = c.execute("SELECT id, name_lower FROM files")
+            low = bytearray()
+            offs = array.array("I")
+            ids = array.array("I")
+            buckets: list[array.array | None] = [None] * self.TRIGRAM_BUCKETS
+            append_off = offs.append
+            append_id = ids.append
+            extend = low.extend
+            low_append = low.append
+            mask = self.TRIGRAM_MASK
+            pos = 0
+            row_i = 0
+            for rid, name_lower in cur:
+                b = name_lower.encode("utf-8")
+                append_off(pos)
+                append_id(rid)
+                extend(b)
+                low_append(10)
+                pos += len(b) + 1
+                lb = len(b)
+                # 每个名称的每个连续 3 字节哈希到 65536 个桶；多桶哈希冲突只增加候选，
+                # 查询阶段仍用 bytes.find 精确校验，不会产生误报。
+                for j in range(lb - 2):
+                    k = ((b[j] * 31 + b[j + 1]) * 31 + b[j + 2]) & mask
+                    a = buckets[k]
+                    if a is None:
+                        buckets[k] = array.array("I", (row_i,))
+                    else:
+                        a.append(row_i)
+                row_i += 1
+            append_off(pos)
+            ver2 = c.execute("PRAGMA data_version").fetchone()[0]
             if ver != ver2:
                 return  # 读取期间索引线程提交了新数据：本次放弃，避免装入半新半旧的快照
-            n = len(rows)
-            names = [""] * n
-            parents = [""] * n
-            isdirs = bytearray(n)
-            parent_pool: dict[str, str] = {}
-            parts: list[bytes] = []
-            offs = array.array("q")
-            pos = 0
-            for i, (name, low, parent, is_dir) in enumerate(rows):
-                names[i] = name
-                p = parent_pool.get(parent)
-                if p is None:
-                    parent_pool[parent] = parent
-                    p = parent
-                parents[i] = p
-                isdirs[i] = is_dir
-                b = low.encode("utf-8")
-                offs.append(pos)
-                parts.append(b)
-                pos += len(b) + 1   # Windows 文件名不含 \n，用 \n 当分隔符可安全做整块字节检索
-            blob = b"\n".join(parts)
-            self._mem = (blob, offs, names, parents, bytes(isdirs))
+            if conn is not None:
+                try:
+                    dv1 = conn.execute("PRAGMA data_version").fetchone()[0]
+                except sqlite3.Error:
+                    dv1 = None
+                if dv1 is None or dv0 != dv1:
+                    return  # 构建期间主连接观察到提交，丢弃旧快照
+                self._dv = dv1
+            self._mem = (low, offs, ids, buckets)
         except Exception:
             logging.exception("搜索内存快照构建失败")
         finally:
+            if c is not None:
+                try:
+                    c.close()
+                except sqlite3.Error:
+                    pass
             self._mem_building = False
 
     # ---- 查询 ----
@@ -2104,18 +2155,20 @@ class Searcher:
         except sqlite3.Error:
             dv = None
         if dv != self._dv:
-            # 其他连接（索引线程）提交了写操作：缓存与内存快照全部作废，退回 SQLite 路径
+            # 其他连接（索引线程）提交了写操作：缓存与内存快照全部作废，退回 SQLite 路径，
+            # 同时安排后台重建快照，下一轮查询自动回到快速路径
             self._dv = dv
             self._cache.clear()
             self._cache_order.clear()
             self._mem = None
+            self.warm_async(cooldown=0.5)
         key = (q, limit)
         hit = self._cache.get(key)
         if hit is not None:
             return hit
         res = None
         snap = self._mem
-        if snap is not None and " " not in q and "\t" not in q and "\n" not in q:
+        if snap is not None:
             try:
                 res = self._mem_search(snap, q, limit)
             except Exception:
@@ -2131,31 +2184,121 @@ class Searcher:
         return res
 
     def _mem_search(self, snap, q: str, limit: int):
-        blob, offs, names, parents, isdirs = snap
-        tb = q.encode("utf-8")
-        cands = []
-        find = blob.find
-        start = 0
-        cap = self.CAND_LIMIT
-        while len(cands) < cap:
-            p = find(tb, start)
-            if p < 0:
-                break
-            cands.append(bisect.bisect_right(offs, p) - 1)
-            start = p + 1
-        if not cands:
+        blob, offs, ids, buckets = snap
+        tokens = q.split()
+        if not tokens:
             return []
-        scored = []
-        for i in cands:
-            name = names[i]
-            low = name.lower()
-            rank = 0 if low == q else (1 if low.startswith(q) else 2)
-            scored.append((rank, len(name), parents[i], i))
-        scored.sort()
+        token_bytes = [t.encode("utf-8") for t in tokens]
+        n = len(offs) - 1
+        cap = self.CAND_LIMIT
+        qb = q.encode("utf-8")
+        qlen = len(qb)
+        shift = max(1, (n - 1).bit_length())
+        i_mask = (1 << shift) - 1
+        len_bits = 11
+        find = blob.find
+        seen = set()
+        keys = []
+        keys_append = keys.append
+        offs_get = offs
+
+        if len(token_bytes) == 1 and len(token_bytes[0]) < 3:
+            # 1-2 个字节的极短查询无法使用 trigram：仍走整块 bytes.find 扫描
+            tb = token_bytes[0]
+            start = 0
+            tlen = len(tb)
+            occ = 0
+            while occ < cap:
+                p = find(tb, start)
+                if p < 0:
+                    break
+                occ += 1
+                i = bisect.bisect_right(offs, p) - 1
+                if i not in seen:
+                    seen.add(i)
+                    st = offs_get[i]
+                    en = offs_get[i + 1] - 1
+                    if p == st:
+                        rank = 0 if en - st == tlen else 1
+                    else:
+                        rank = 2
+                    name_len = en - st
+                    keys_append((rank << (len_bits + shift)) | (min(name_len, 2047) << shift) | i)
+                start = p + 1
+        else:
+            # 任一 token 少于 3 字节且是多关键词时退回 SQLite AND 查询
+            if any(len(t) < 3 for t in token_bytes):
+                return None
+            # 选所有 token 的所有 trigram 桶中最短的一个做候选集
+            best_bucket = None
+            best_len = 1 << 60
+            for tb in token_bytes:
+                for j in range(len(tb) - 2):
+                    k = ((tb[j] * 31 + tb[j + 1]) * 31 + tb[j + 2]) & self.TRIGRAM_MASK
+                    a = buckets[k]
+                    if a is None:
+                        return []
+                    la = len(a)
+                    if la < best_len:
+                        best_bucket = a
+                        best_len = la
+            if not best_bucket:
+                return []
+            single = len(token_bytes) == 1
+            tb0 = token_bytes[0]
+            for i in best_bucket:
+                if i in seen:
+                    continue
+                st = offs_get[i]
+                en = offs_get[i + 1] - 1
+                if single:
+                    p = find(tb0, st, en)
+                    if p < 0:
+                        continue
+                    if p == st:
+                        rank = 0 if en - st == qlen else 1
+                    else:
+                        rank = 2
+                else:
+                    ok = True
+                    for tb in token_bytes:
+                        if find(tb, st, en) < 0:
+                            ok = False
+                            break
+                    if not ok:
+                        continue
+                    p = find(qb, st, en)
+                    rank = 0 if (p == st and en - st == qlen) else (1 if p == st else 2)
+                seen.add(i)
+                name_len = en - st
+                keys_append((rank << (len_bits + shift)) | (min(name_len, 2047) << shift) | i)
+                if len(seen) >= cap:
+                    break
+
+        if not keys:
+            return []
+        keys.sort()
+        top_ids = []
+        for key in keys[:limit]:
+            top_ids.append(ids[key & i_mask])
+        conn = self._ensure()
+        if conn is None or not top_ids:
+            return None if conn is None else []
+        ph = ",".join("?" * len(top_ids))
+        try:
+            rows = conn.execute(
+                "SELECT id, name, parent, is_dir FROM files WHERE id IN (%s)" % ph, top_ids
+            ).fetchall()
+        except sqlite3.Error:
+            logging.exception("内存搜索回表失败，回退 SQLite")
+            return None
+        rowmap = {r[0]: (r[1], r[2], r[3]) for r in rows}
         out = []
-        for _rank, _ln, parent, i in scored[:limit]:
-            name = names[i]
-            out.append((name, os.path.join(parent, name), isdirs[i]))
+        for rid in top_ids:
+            row = rowmap.get(rid)
+            if row is not None:
+                name, parent, is_dir = row
+                out.append((name, os.path.join(parent, name), is_dir))
         return out
 
     @staticmethod
