@@ -21,7 +21,8 @@ SnapSeek —— 截图贴图 + 文件速查 二合一桌面小工具（Windows /
         - 输入应用名片段模糊匹配开始菜单应用与内置启动项（如 cmd/calc/记事本）直接启动
   · 后台常驻：启动后最小化到系统托盘（右下角通知区域），左键托盘图标开关搜索面板，
         右键菜单可 打开搜索 / 立即截图 / 退出；首次启动弹气泡提示
-  · 后台 SQLite 索引：首次全量建立，之后按目录 mtime_ns 做增量更新
+  · 后台 SQLite 索引：首次全量建立，之后按目录 mtime_ns 增量更新；运行期间用
+        ReadDirectoryChangesW 监听文件变化，只重扫变化目录，新增/删除文件免重启即可搜索
   · 热键自动降级：首选组合被其他程序占用时按候选表依次尝试，实际生效的组合写入日志
 
 技术实现
@@ -351,6 +352,34 @@ kernel32.CreateMutexW.argtypes = [c_void, wt.BOOL, wt.LPCWSTR]
 kernel32.CreateMutexW.restype = c_void
 kernel32.CloseHandle.argtypes = [c_void]
 kernel32.CloseHandle.restype = wt.BOOL
+
+# --- 目录变化监听（ReadDirectoryChangesW） ---
+FILE_LIST_DIRECTORY = 0x0001
+FILE_SHARE_READ = 0x00000001
+FILE_SHARE_WRITE = 0x00000002
+FILE_SHARE_DELETE = 0x00000004
+OPEN_EXISTING = 3
+FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+FILE_NOTIFY_CHANGE_FILE_NAME = 0x00000001
+FILE_NOTIFY_CHANGE_DIR_NAME = 0x00000002
+ERROR_OPERATION_ABORTED = 995
+ERROR_NOTIFY_ENUM_DIR = 1022
+FILE_ACTION_ADDED = 1
+FILE_ACTION_REMOVED = 2
+FILE_ACTION_MODIFIED = 3
+FILE_ACTION_RENAMED_OLD_NAME = 4
+FILE_ACTION_RENAMED_NEW_NAME = 5
+kernel32.CreateFileW.argtypes = [
+    wt.LPCWSTR, wt.DWORD, wt.DWORD, c_void, wt.DWORD, wt.DWORD, c_void,
+]
+kernel32.CreateFileW.restype = c_void
+kernel32.ReadDirectoryChangesW.argtypes = [
+    c_void, c_void, wt.DWORD, wt.BOOL, wt.DWORD,
+    ctypes.POINTER(wt.DWORD), c_void, c_void,
+]
+kernel32.ReadDirectoryChangesW.restype = wt.BOOL
+kernel32.CancelIoEx.argtypes = [c_void, c_void]
+kernel32.CancelIoEx.restype = wt.BOOL
 
 # --- 顶层窗口枚举（悬停检测窗口区域） ---
 user32.GetTopWindow.argtypes = [c_void]
@@ -1811,9 +1840,150 @@ def default_roots() -> list[str]:
     return roots
 
 
-class Indexer:
-    """后台索引线程：首次全量扫描；之后仅重扫 mtime_ns 发生变化的目录。"""
+class _DirChangeWatcher:
+    """基于 ReadDirectoryChangesW 的目录变化监听器。
 
+    每个固定磁盘根目录一个后台线程，阻塞等待系统通知；收到通知后只把
+    变化的父目录/被删除路径批量交给回调，不在监听线程里访问数据库。
+    """
+
+    BUFFER_SIZE = 256 * 1024
+
+    def __init__(self, roots: list[str], on_batch, on_problem):
+        self.roots = list(roots)
+        self._on_batch = on_batch
+        self._on_problem = on_problem
+        self._stop = threading.Event()
+        self._handles: set[int] = set()
+        self._handles_lock = threading.Lock()
+        self._threads: list[threading.Thread] = []
+
+    def start(self) -> None:
+        for root in self.roots:
+            t = threading.Thread(
+                target=self._reader, args=(root,), daemon=True,
+                name=f"dir-watch-{root[:1]}",
+            )
+            self._threads.append(t)
+            t.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._handles_lock:
+            handles = list(self._handles)
+        for h in handles:
+            try:
+                kernel32.CancelIoEx(h, None)
+            except Exception:
+                pass
+        for t in self._threads:
+            t.join(timeout=1.0)
+
+    def _reader(self, root: str) -> None:
+        invalid = ctypes.c_void_p(-1).value
+        handle = kernel32.CreateFileW(
+            root,
+            FILE_LIST_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+        if not handle or handle == invalid:
+            err = ctypes.get_last_error()
+            logging.warning("目录监听打开失败 root=%s err=%s", root, err)
+            self._on_problem("failed", root)
+            return
+        with self._handles_lock:
+            self._handles.add(handle)
+        buf = ctypes.create_string_buffer(self.BUFFER_SIZE)
+        try:
+            while not self._stop.is_set():
+                returned = wt.DWORD(0)
+                ok = kernel32.ReadDirectoryChangesW(
+                    handle,
+                    buf,
+                    self.BUFFER_SIZE,
+                    True,
+                    FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME,
+                    ctypes.byref(returned),
+                    None,
+                    None,
+                )
+                if self._stop.is_set():
+                    break
+                if not ok:
+                    err = ctypes.get_last_error()
+                    if err == ERROR_OPERATION_ABORTED:
+                        break
+                    if err == ERROR_NOTIFY_ENUM_DIR:
+                        # 缓冲区溢出：部分事件丢失，交给上层做一次低频兜底校准
+                        logging.warning("目录监听缓冲区溢出 root=%s", root)
+                        self._on_problem("overflow", root)
+                        continue
+                    logging.warning("目录监听失败 root=%s err=%s", root, err)
+                    self._on_problem("failed", root)
+                    break
+                n = returned.value
+                if n <= 0:
+                    break
+                self._dispatch_buffer(root, buf.raw[:n])
+        except Exception:
+            logging.exception("目录监听线程异常 root=%s", root)
+            self._on_problem("failed", root)
+        finally:
+            with self._handles_lock:
+                self._handles.discard(handle)
+            kernel32.CloseHandle(handle)
+
+    def _dispatch_buffer(self, root: str, data: bytes) -> None:
+        dirs: set[str] = set()
+        purges: set[str] = set()
+        off = 0
+        n = len(data)
+        while off + 12 <= n:
+            nxt, action, flen = struct.unpack_from("<III", data, off)
+            if flen <= 0 or off + 12 + flen > n:
+                break
+            rel = data[off + 12:off + 12 + flen].decode("utf-16-le", "ignore")
+            if rel:
+                self._handle_event(root, rel, action, dirs, purges)
+            if nxt == 0:
+                break
+            off += nxt
+            if off <= 0 or off >= n:
+                break
+        if dirs or purges:
+            self._on_batch(dirs, purges)
+
+    @staticmethod
+    def _handle_event(root: str, rel: str, action: int,
+                      dirs: set[str], purges: set[str]) -> None:
+        rel = rel.lstrip("\\")
+        if not rel:
+            return
+        parts = rel.split("\\")
+        # 只检查父路径中的目录名；文件名即便以 . 开头也不是跳过目录
+        for part in parts[:-1]:
+            if not part or _skip_dir(part):
+                return
+        full = os.path.normpath(os.path.join(root, rel))
+        parent = os.path.dirname(full) or root
+        if action in (FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
+                      FILE_ACTION_RENAMED_NEW_NAME):
+            dirs.add(parent)
+        elif action in (FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_OLD_NAME):
+            purges.add(full)
+            dirs.add(parent)
+
+
+class Indexer:
+    """后台索引线程：首次全量扫描；之后按目录 mtime_ns 做增量更新。
+    程序运行期间由 ReadDirectoryChangesW 监听变化，只重扫变化的父目录。"""
+
+    WATCH_QUIET = 0.05      # 单次文件变化后的防抖窗口
+    WATCH_MAX_BATCH = 0.5   # 连续大量变化时最长合并时间
     SCHEMA_VERSION = 2
     # v2：不再单独存 path 列（由 parent + '\' + name 拼接），行更窄、扫描更快
     SCHEMA = (
@@ -1835,12 +2005,266 @@ class Indexer:
         self.roots = roots  # None 表示使用 default_roots()
         self.state = {"phase": "idle", "count": 0}
         self._lock = threading.Lock()
+        self._watch_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._schema_ready = threading.Event()
+        self._watch_queue: "queue.Queue" = queue.Queue()
+        self._watcher: _DirChangeWatcher | None = None
+        self._change_thread: threading.Thread | None = None
+        self._watcher_failed = False
+        self._last_fallback = 0.0
+        self.generation = 0
 
     def start(self, full: bool = False) -> bool:
-        """在后台线程启动一次扫描；若已有扫描在跑则返回 False。"""
+        """在后台线程启动一次扫描，并确保目录监听已启动。"""
+        self._ensure_watching()
         t = threading.Thread(target=self._worker, args=(full,), daemon=True, name="indexer")
         t.start()
         return True
+
+    def stop(self) -> None:
+        """停止目录监听与后台更新线程（程序退出时调用）。"""
+        self._stop.set()
+        with self._watch_lock:
+            watcher = self._watcher
+            worker = self._change_thread
+            self._watcher = None
+            self._change_thread = None
+        if watcher is not None:
+            try:
+                watcher.stop()
+            except Exception:
+                logging.exception("停止目录监听失败")
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=1.0)
+
+    def _ensure_watching(self) -> None:
+        with self._watch_lock:
+            if self._watcher is None and not self._stop.is_set():
+                roots = list(self.roots) if self.roots is not None else default_roots()
+                if roots:
+                    self._watcher = _DirChangeWatcher(
+                        roots, self._on_watch_batch, self._on_watch_problem,
+                    )
+                    self._watcher.start()
+            if (self._change_thread is None
+                    and self._watcher is not None
+                    and not self._stop.is_set()):
+                self._change_thread = threading.Thread(
+                    target=self._change_loop, daemon=True, name="index-watch-apply",
+                )
+                self._change_thread.start()
+
+    def _on_watch_batch(self, dirs: set[str], purges: set[str]) -> None:
+        if not self._stop.is_set():
+            self._watch_queue.put(("changes", dirs, purges))
+
+    def _on_watch_problem(self, kind: str, root: str) -> None:
+        if not self._stop.is_set():
+            self._watch_queue.put((kind, root))
+
+    def _change_loop(self) -> None:
+        """合并目录监听事件，短暂防抖后批量更新受影响目录。"""
+        # 等首次建库/结构校验完成，避免监听线程抢在 schema 创建前写库
+        while not self._stop.is_set() and not self._schema_ready.is_set():
+            self._schema_ready.wait(0.2)
+        if self._stop.is_set():
+            return
+        while not self._stop.is_set():
+            try:
+                item = self._watch_queue.get(timeout=0.5)
+            except queue.Empty:
+                self._maybe_fallback_scan()
+                continue
+            if self._stop.is_set():
+                break
+            dirs: set[str] = set()
+            purges: set[str] = set()
+            need_fallback = False
+            handled = False
+            deadline = time.monotonic() + self.WATCH_MAX_BATCH
+            while True:
+                kind = item[0]
+                if kind == "changes":
+                    dirs.update(item[1])
+                    purges.update(item[2])
+                    handled = True
+                elif kind == "overflow":
+                    need_fallback = True
+                elif kind == "failed":
+                    self._watcher_failed = True
+                    logging.warning("目录监听不可用，启用低频兜底扫描 root=%s", item[1])
+                # 安静 50ms 即提交单个变化；连续大量事件时合并到最长 0.5s
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    item = self._watch_queue.get(timeout=min(self.WATCH_QUIET, remaining))
+                except queue.Empty:
+                    break
+            if self._stop.is_set():
+                break
+            if handled and (dirs or purges):
+                self._apply_watch_batch(dirs, purges)
+            if need_fallback:
+                self._maybe_fallback_scan(force=True)
+
+    def _maybe_fallback_scan(self, force: bool = False) -> None:
+        """监听失败时每 60s 兜底一次全量增量扫描；缓冲区溢出时立即校准（限频）。"""
+        now = time.time()
+        interval = 10.0 if force else 60.0
+        if not force and not self._watcher_failed:
+            return
+        if now - self._last_fallback < interval:
+            return
+        self._last_fallback = now
+        logging.info("触发索引兜底扫描 watcher_failed=%s force=%s",
+                     self._watcher_failed, force)
+        try:
+            self.start()
+        except Exception:
+            logging.exception("启动兜底扫描失败")
+
+    def _purge_subtree(self, conn: sqlite3.Connection, path: str) -> int:
+        """删除某个已删除/重命名旧路径对应的目录与文件记录（含整个子树）。"""
+        path = path.rstrip("\\")
+        if not path or len(path) <= 2:
+            return 0
+        pattern = _escape_like(path + "\\") + "%"
+        cur = conn.execute(
+            "DELETE FROM files WHERE parent=? OR parent LIKE ? ESCAPE '\\'",
+            (path, pattern),
+        )
+        deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        conn.execute(
+            "DELETE FROM dirs WHERE path=? OR path LIKE ? ESCAPE '\\'",
+            (path, pattern),
+        )
+        return deleted
+
+    def _apply_watch_batch(self, dirs: set[str], purges: set[str]) -> None:
+        """后台把监听事件合并后写入 SQLite；只重扫受影响的目录。"""
+        if self._stop.is_set():
+            return
+        t0 = time.time()
+        conn = None
+        try:
+            # 等首次全量扫描释放写锁；平时这里几乎立即拿到
+            self._lock.acquire()
+            try:
+                conn = sqlite3.connect(self.db_path, timeout=15)
+                conn.execute("PRAGMA synchronous=NORMAL")
+                changed = self._apply_watch_changes(conn, dirs, purges)
+                conn.commit()
+                if changed:
+                    self.generation += 1
+                    logging.info(
+                        "目录监听增量更新 dirs=%d purge=%d 变更=%d 耗时=%.3fs",
+                        len(dirs), len(purges), changed, time.time() - t0,
+                    )
+            finally:
+                self._lock.release()
+        except Exception:
+            logging.exception("目录监听增量更新失败")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+
+    def _apply_watch_changes(self, conn: sqlite3.Connection,
+                             dirs: set[str], purges: set[str]) -> int:
+        changed_rows = 0
+        for path in purges:
+            changed_rows += self._purge_subtree(conn, path)
+        if not dirs:
+            return changed_rows
+        # 直接事件目录强制重扫；扫描子目录时再根据 dirs.mtime 决定是否继续下钻
+        stack: list[tuple[str, int, bool]] = []
+        seen_direct: set[str] = set()
+        for d in dirs:
+            d = d.rstrip("\\") if len(d) > 3 else d
+            if not d or d in seen_direct:
+                continue
+            seen_direct.add(d)
+            try:
+                st = os.stat(d, follow_symlinks=False)
+                if not stat.S_ISDIR(st.st_mode):
+                    continue
+                if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+                    continue
+            except OSError:
+                continue
+            stack.append((d, st.st_mtime_ns, True))
+
+        insert_sql = (
+            "INSERT INTO files(parent, name, name_lower, is_dir, size, mtime)"
+            " VALUES (?,?,?,?,?,?)"
+        )
+        visited: set[str] = set()
+        last_commit = time.time()
+        pending = False
+        while stack:
+            d, dm, forced = stack.pop()
+            if d in visited:
+                continue
+            visited.add(d)
+            try:
+                old = conn.execute("SELECT mtime FROM dirs WHERE path=?", (d,)).fetchone()
+                old_m = old[0] if old else None
+                if not forced and old_m == dm:
+                    continue
+                # 先记下旧一级子目录，处理子目录被删除但漏事件的情况
+                old_child_dirs = [
+                    row[0] for row in conn.execute(
+                        "SELECT name FROM files WHERE parent=? AND is_dir=1", (d,)
+                    )
+                ]
+                with os.scandir(d) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            conn.execute("DELETE FROM files WHERE parent=?", (d,))
+            rows = []
+            append_row = rows.append
+            new_child_dirs: set[str] = set()
+            for e in entries:
+                name = e.name
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        if _skip_dir(name):
+                            continue
+                        st = e.stat(follow_symlinks=False)
+                        if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+                            continue
+                        append_row((d, name, name.lower(), 1, 0, 0))
+                        new_child_dirs.add(name)
+                        stack.append((e.path, st.st_mtime_ns, False))
+                    elif e.is_file(follow_symlinks=False):
+                        st = e.stat(follow_symlinks=False)
+                        if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+                            continue
+                        append_row((d, name, name.lower(), 0, st.st_size, st.st_mtime_ns))
+                except OSError:
+                    continue
+            if rows:
+                conn.executemany(insert_sql, rows)
+            conn.execute("INSERT OR REPLACE INTO dirs(path, mtime) VALUES (?, ?)", (d, dm))
+            changed_rows += len(rows)
+            pending = True
+            for old_name in old_child_dirs:
+                if old_name not in new_child_dirs:
+                    old_path = os.path.join(d, old_name)
+                    changed_rows += self._purge_subtree(conn, old_path)
+            now = time.time()
+            if now - last_commit > 0.2:
+                conn.commit()
+                last_commit = now
+                pending = False
+        if pending:
+            conn.commit()
+        return changed_rows
 
     def _worker(self, full: bool) -> None:
         if not self._lock.acquire(blocking=False):
@@ -1866,6 +2290,7 @@ class Indexer:
                 full = True
             else:
                 conn.executescript(self.SCHEMA)
+            self._schema_ready.set()
             if full:
                 conn.execute("DELETE FROM files")
                 conn.execute("DELETE FROM dirs")
@@ -1877,6 +2302,7 @@ class Indexer:
             self._scan(conn, is_full)
             conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('last_scan', ?)", (str(int(time.time())),))
             conn.commit()
+            self.generation += 1
             self.state.update(phase="done", count=conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
             logging.info("索引完成 full=%s 条目=%s 耗时=%.2fs", is_full, self.state["count"], time.time() - t0)
         except Exception:
@@ -2226,13 +2652,17 @@ class Searcher:
                     keys_append((rank << (len_bits + shift)) | (min(name_len, 2047) << shift) | i)
                 start = p + 1
         else:
-            # 任一 token 少于 3 字节且是多关键词时退回 SQLite AND 查询
-            if any(len(t) < 3 for t in token_bytes):
+            # 多关键词中只要至少一个词 >=3 字节，就能用它的 trigram 桶生成候选，
+            # 其余 1–2 字节短词在候选校验阶段用 bytes.find 一并过滤，无需退回 SQLite。
+            # 只有所有关键词都短于 3 字节时才走 SQLite 兜底（这种查询很少见）。
+            if all(len(t) < 3 for t in token_bytes):
                 return None
-            # 选所有 token 的所有 trigram 桶中最短的一个做候选集
+            # 选所有可用 trigram 桶中最短的一个做候选集
             best_bucket = None
             best_len = 1 << 60
             for tb in token_bytes:
+                if len(tb) < 3:
+                    continue
                 for j in range(len(tb) - 2):
                     k = ((tb[j] * 31 + tb[j + 1]) * 31 + tb[j + 2]) & self.TRIGRAM_MASK
                     a = buckets[k]
@@ -5143,8 +5573,9 @@ class App:
 
         self.searcher = Searcher(DB_PATH)
         self.indexer = Indexer(DB_PATH)
+        self._seen_index_gen = self.indexer.generation
+        self._initial_index_warmed = False
         self.indexer.start()
-        self._post_index_warmed = False
         # 启动即在后台把搜索内存快照热起来，首次双击 Ctrl 输入时直接走毫秒级内存路径
         self.searcher.warm_async(cooldown=0.0)
         self.recent_paths: list[str] = self._load_recent()
@@ -5227,10 +5658,21 @@ class App:
             self._hk_labels_synced = True
             if self.palette.visible:
                 self.palette.refresh(force=True)
-        # 后台索引扫描完成后刷新一次搜索内存快照，让新索引立即可被毫秒级路径命中
-        if not self._post_index_warmed and self.indexer.state.get("phase") == "done":
-            self._post_index_warmed = True
-            self.searcher.warm_async(cooldown=0.5)
+        # 索引完成（启动扫描或目录监听增量更新）后：首次启动扫描完成时热一次内存快照；
+        # 之后若搜索面板正开着且有输入，立即刷新结果，让新文件马上可见。
+        # 面板关闭时不在后台反复重建整份内存快照，避免频繁文件变化导致 CPU 抖动；
+        # 下次打开面板/查询时 Searcher 会自动按 data_version 失效并恢复快速路径。
+        gen = self.indexer.generation
+        if gen != self._seen_index_gen:
+            self._seen_index_gen = gen
+            if not self._initial_index_warmed:
+                self._initial_index_warmed = True
+                self.searcher.warm_async(cooldown=0.5)
+            if self.palette.visible and self.palette.entry.get().strip():
+                try:
+                    self.palette.refresh(force=True)
+                except Exception:
+                    logging.exception("索引更新后刷新搜索面板失败")
         while True:
             try:
                 ev = self.events.get_nowait()
@@ -5325,6 +5767,10 @@ class App:
         try:
             self.root.mainloop()
         finally:
+            try:
+                self.indexer.stop()
+            except Exception:
+                pass
             self.searcher.close()
             try:
                 self.tray.stop()
@@ -5415,8 +5861,49 @@ def selftest() -> int:
         assert s.search("ALPHA") == mem_rows, "大写查询异常"
         assert s.search("gamma") == [], "已删除文件仍被搜到"
         assert [x[0] for x in s.search("beta plan")] == ["beta_plan.md"], "多关键词 SQL 路径异常"
+        s._cache.clear()
+        s._cache_order.clear()
+        mixed = s.search("beta p")
+        assert [x[0] for x in mixed] == ["beta_plan.md"], f"长词+短词内存查询异常：{mixed}"
         s.close()
         print(f"[4] 索引 / 搜索 / 增量更新 / 删除清理 OK：report -> {r1[0][1]}（含内存快照一致性）")
+
+    # 4b) 目录监听：运行期间新增 / 删除文件无需重启即可搜索
+    with tempfile.TemporaryDirectory() as td_w:
+        wroot = Path(td_w) / "root"
+        wroot.mkdir()
+        (wroot / "base_watch.txt").write_text("x", encoding="utf-8")
+        wdb = Path(td_w) / "watch.db"
+        widx = Indexer(wdb, roots=[str(wroot)])
+        ws = Searcher(wdb)
+        ws._last_warm = time.time() + 30  # 自检不启动后台快照线程，避免临时目录清理竞争
+        widx.start(False)
+        try:
+            deadline = time.time() + 6
+            while widx.state.get("phase") != "done" and time.time() < deadline:
+                time.sleep(0.02)
+            assert widx.state.get("phase") == "done", "目录监听测试初始索引未完成"
+            wf = wroot / "watch_new_file.txt"
+            wf.write_text("z", encoding="utf-8")
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                if any(x[0] == "watch_new_file.txt" for x in ws.search("watch_new_file")):
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError("目录监听未捕获新增文件")
+            wf.unlink()
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                if not ws.search("watch_new_file"):
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError("目录监听未捕获删除文件")
+        finally:
+            widx.stop()
+            ws.close()
+        print("[4b] 目录监听增量更新 OK（新增 / 删除文件免重启即时生效）")
 
     # 5) junction（重解析点）必须跳过，否则会顺环重复索引
     with tempfile.TemporaryDirectory() as td2:
