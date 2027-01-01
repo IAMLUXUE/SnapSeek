@@ -83,6 +83,7 @@ import zlib
 from pathlib import Path
 
 import tkinter as tk
+import tkinter.font as tkfont
 
 # ==========================================================================
 # 常量与配置
@@ -159,7 +160,7 @@ RECENT_MAX = 20
 
 # 标注工具 / 操作按钮 / 调色板（Snipaste 风格）
 ANN_TOOLS = [
-    ("rect", "矩形"), ("ellipse", "椭圆"), ("arrow", "箭头"), ("pen", "画笔"),
+    ("rect", "矩形"), ("ellipse", "椭圆"), ("line", "直线"), ("arrow", "箭头"), ("pen", "画笔"),
     ("marker", "荧光笔"), ("mosaic", "马赛克"), ("text", "文字"), ("eraser", "橡皮擦"),
 ]
 ANN_ACTIONS = [
@@ -171,7 +172,7 @@ ANN_COLOR_NAMES = {
     "#f5222d": "红色", "#fa8c16": "橙色", "#fadb14": "黄色", "#52c41a": "绿色",
     "#1890ff": "蓝色", "#ffffff": "白色", "#000000": "黑色",
 }
-ANN_WIDTH = {"rect": 3, "ellipse": 3, "arrow": 3, "pen": 3, "marker": 14}
+ANN_WIDTH = {"rect": 3, "ellipse": 3, "line": 3, "arrow": 3, "pen": 3, "marker": 14}
 ANN_TEXT_SIZE = 18       # 文字标注字号（像素，负高度传给 Tk / LOGFONT）
 ANN_FONT_FACE = "Microsoft YaHei UI"
 ANN_ERASER_R = 10        # 橡皮擦命中半径（像素）
@@ -1201,6 +1202,9 @@ def rasterize_shape(buf: bytearray, w: int, h: int, shape: dict) -> None:
             for o in offs:
                 yy, xx = divmod(o // 3, bw)
                 _put_px(buf, ((by0 + yy) * w + bx0 + xx) * 3, color, 0.4)
+    elif tool == "line":
+        _draw_line(buf, w, h, shape["x0"], shape["y0"], shape["x1"], shape["y1"],
+                   shape.get("width", 3), color)
     elif tool == "arrow":
         x0, y0, x1, y1 = shape["x0"], shape["y0"], shape["x1"], shape["y1"]
         th = shape.get("width", 3)
@@ -3773,6 +3777,10 @@ def _tb_icon(cv: tk.Canvas, name: str, cx: float, cy: float, col: str, bg: str) 
         cv.create_rectangle(cx - 8, cy - 6, cx + 8, cy + 6, outline=col, width=w1, tags=tags)
     elif name == "ellipse":
         O(cx - 8, cy - 6, cx + 8, cy + 6)
+    elif name == "line":
+        L(cx - 7.5, cy + 6.0, cx + 7.5, cy - 6.0)
+        cv.create_oval(cx - 8.6, cy + 4.9, cx - 6.4, cy + 7.1, fill=col, outline="", tags=tags)
+        cv.create_oval(cx + 6.4, cy - 7.1, cx + 8.6, cy - 4.9, fill=col, outline="", tags=tags)
     elif name == "arrow":
         L(cx - 7.5, cy + 5.5, cx + 5.5, cy - 5.5, arrow=tk.LAST)
     elif name == "pen":
@@ -3880,6 +3888,16 @@ class ShotOverlay:
             0, 0, anchor="nw", fill="#ffffff",
             font=("Microsoft YaHei UI", 9), text="", state="hidden",
         )
+        self._sel_lbl_w = 64
+        self._sel_lbl_h = 16
+        self.live_sel_rect = None
+        self.sel_lbl_win: tk.Toplevel | None = None
+        self.sel_lbl_cv: tk.Canvas | None = None
+        self._sel_lbl_bg_item = None
+        self._sel_lbl_txt_item = None
+        self._sel_lbl_font: tkfont.Font | None = None
+        self._sel_lbl_text = ""
+        self._sel_lbl_pos = None
 
         # ---- 放大镜 / 取色器 ----
         self.loupe = tk.Toplevel(self.win)
@@ -3948,6 +3966,10 @@ class ShotOverlay:
         self._rs_start: tuple[int, int, int, int] | None = None  # 拖动开始时的选区边界 (x0,y0,x1,y1)
         self._hover_handle: str | None = None
         self._cursor_now = ""
+        self._moving = False                                  # 正在整体移动选区
+        self._mv_start: tuple[int, int] | None = None         # 移动开始时的鼠标屏幕坐标
+        self._mv_sel: tuple[int, int, int, int] | None = None  # 移动开始时的选区 (x,y,w,h)
+        self._space_down = False                              # 按住空格可在选区内任意位置拖动移动选区
 
         c = self.canvas
         c.bind("<Motion>", self._on_hover)
@@ -3967,6 +3989,8 @@ class ShotOverlay:
             ("<Control-z>", self._key_undo),
             ("<Control-y>", self._key_redo),
             ("<Control-Z>", self._key_redo),
+            ("<KeyPress-space>", self._key_space_down),
+            ("<KeyRelease-space>", self._key_space_up),
         ):
             fid = r.bind_all(seq, cb)
             self._all_binds.append((seq, fid))
@@ -4175,8 +4199,9 @@ class ShotOverlay:
 
     def _live_dblclick(self, e):
         if self.state == "annotate":
-            if self._handle_at(e.x, e.y) is not None:
-                return "break"  # 双击落在选区边框/手柄上是在调大小，不当作“贴图”
+            if (self._move_grip_at(e.x, e.y) is not None
+                    or self._handle_at(e.x, e.y) is not None):
+                return "break"  # 双击落在选区边框/手柄/移动柄上是在调范围，不当作“贴图”
             self._finish("pin")
             return "break"
         return None
@@ -4187,12 +4212,19 @@ class ShotOverlay:
     def _live_hover(self, e):
         if self.state == "select":
             self._on_hover(e)
-        elif self.state == "annotate" and self._cur_shape is None and self._resizing is None:
-            # 标注阶段：靠近选区边框/四角时切换为缩放光标，提示可拖拽调整截屏范围
-            h = self._handle_at(e.x, e.y)
-            if h != self._hover_handle:
+        elif self.state == "annotate" and self._cur_shape is None and not self._moving:
+            if self._resizing is not None:
+                return
+            # 标注阶段：靠近选区边框/四角时切换为缩放光标；靠近顶部移动柄或按住空格时显示移动光标
+            if self._space_down or self._move_grip_at(e.x, e.y) is not None:
+                h = None
+                cur = "fleur"
+            else:
+                h = self._handle_at(e.x, e.y)
+                cur = _RESIZE_CURSORS[h] if h else self._tool_cursor()
+            if h != self._hover_handle or cur != self._cursor_now:
                 self._hover_handle = h
-                self._set_cv_cursor(_RESIZE_CURSORS[h] if h else self._tool_cursor())
+                self._set_cv_cursor(cur)
 
     def _keep_toolbar_top(self):
         """防止点击画布后 Windows 把主全屏窗口提到工具条之上，导致工具条消失/点不到。
@@ -4221,10 +4253,116 @@ class ShotOverlay:
         bb = c.bbox(self.lbl)
         tw = (bb[2] - bb[0]) if bb else 64
         th = (bb[3] - bb[1]) if bb else 16
+        self._sel_lbl_w, self._sel_lbl_h = tw, th
         lx = min(x1, max(0, self.w - tw - 12))
         ly = y1 - th - 10 if y1 > th + 14 else y1 + 4
         c.coords(self.lbl, lx + 6, ly + 3)
         c.coords(self.lbl_bg, lx, ly, lx + tw + 12, ly + th + 6)
+
+    def _ensure_sel_label(self):
+        """创建独立的尺寸标签小窗，移动选区时与亮区画布同帧移动。"""
+        if self.sel_lbl_win is not None:
+            return
+        win = tk.Toplevel(self.win)
+        win.withdraw()
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.configure(bg="#0b1220")
+        cv = tk.Canvas(win, bg="#0b1220", highlightthickness=0, bd=0)
+        cv.pack(fill="both", expand=True)
+        bg_item = cv.create_rectangle(0, 0, 1, 1, fill="#0b1220", outline=C_ACCENT)
+        txt_item = cv.create_text(6, 3, anchor="nw", fill="#ffffff",
+                                  font=("Microsoft YaHei UI", 9), text="")
+        self.sel_lbl_win = win
+        self.sel_lbl_cv = cv
+        self._sel_lbl_bg_item = bg_item
+        self._sel_lbl_txt_item = txt_item
+        self._sel_lbl_font = tkfont.Font(root=self.win, family="Microsoft YaHei UI", size=9)
+        self._sel_lbl_text = ""
+        self._sel_lbl_pos = None
+
+    def _draw_sel_label(self, x1: int, y1: int, cw: int, ch: int, flush: bool = False):
+        """更新尺寸标签内容与位置；拖动过程只移动窗口，不触发 Tk 空闲重绘。"""
+        win = self.sel_lbl_win
+        if win is None:
+            return
+        text = f"{cw} × {ch}"
+        size_changed = text != self._sel_lbl_text
+        if size_changed:
+            self._sel_lbl_text = text
+            f = self._sel_lbl_font
+            tw = max(1, f.measure(text))
+            th = max(1, f.metrics("linespace"))
+            w, h = tw + 12, th + 6
+            self._sel_lbl_w, self._sel_lbl_h = w, h
+            try:
+                cv = self.sel_lbl_cv
+                cv.configure(width=w, height=h)
+                cv.coords(self._sel_lbl_bg_item, 0, 0, w - 1, h - 1)
+                cv.itemconfigure(self._sel_lbl_txt_item, text=text)
+                cv.coords(self._sel_lbl_txt_item, 6, 3)
+            except tk.TclError:
+                pass
+        w = self._sel_lbl_w or 64
+        h = self._sel_lbl_h or 22
+        th_txt = max(1, h - 6)
+        lx = min(x1, max(0, self.w - w))
+        ly = y1 - th_txt - 10 if y1 > th_txt + 14 else y1 + 4
+        sx, sy = self.x0 + lx, self.y0 + ly
+        self._sel_lbl_pos = (sx, sy, w, h)
+        try:
+            if win.state() == "withdrawn":
+                win.deiconify()
+        except tk.TclError:
+            pass
+        if flush:
+            try:
+                win.geometry(f"{w}x{h}+{sx}+{sy}")
+                win.update_idletasks()
+            except tk.TclError:
+                pass
+            return
+        if size_changed:
+            try:
+                win.geometry(f"{w}x{h}+{sx}+{sy}")
+            except tk.TclError:
+                pass
+            self._move_toplevel_sync(win, sx, sy, w, h)
+        else:
+            self._move_toplevel_sync(win, sx, sy)
+
+    @staticmethod
+    def _move_toplevel_sync(win, x: int, y: int, w: int | None = None, h: int | None = None):
+        """用 Win32 同步移动顶层窗口，不经过 Tk 空闲队列，避免多窗口跟随不同步。"""
+        try:
+            frame = int(win.wm_frame(), 16)
+        except Exception:
+            try:
+                frame = win.winfo_id()
+            except tk.TclError:
+                return
+        flags = SWP_NOZORDER | SWP_NOACTIVATE
+        if w is None or h is None:
+            flags |= SWP_NOSIZE
+        try:
+            user32.SetWindowPos(
+                c_void(frame), None, int(x), int(y),
+                int(w) if w is not None else 0,
+                int(h) if h is not None else 0,
+                flags,
+            )
+        except Exception:
+            pass
+
+    def _raise_live_chrome(self):
+        """保证亮区画布上的选区边框与手柄始终压在标注图形之上。"""
+        cv = self.live_cv
+        try:
+            if self.live_sel_rect is not None:
+                cv.tag_raise(self.live_sel_rect)
+            cv.tag_raise("handle")
+        except tk.TclError:
+            pass
 
     def _hide_sel(self):
         for item in (self.rect, self.lbl_bg, self.lbl):
@@ -4256,7 +4394,7 @@ class ShotOverlay:
         self.state = "annotate"
         self.sel = (x1, y1, cw, ch)
         self._hide_loupe()
-        self._show_sel(x1, y1, x1 + cw, y1 + ch)
+        self._hide_sel()
         self.orig_crop = crop_rgb(self.rgb, self.w, x1, y1, cw, ch)
         self.shapes = []
         self.undo_stack = []
@@ -4268,6 +4406,10 @@ class ShotOverlay:
         self._resizing = None
         self._rs_start = None
         self._hover_handle = None
+        self._moving = False
+        self._mv_start = None
+        self._mv_sel = None
+        self._space_down = False
 
         # 亮区预览转为标注画布：底图仍是全屏原图（只换视口偏移 -x1,-y1），
         # 调整选区时只需改画布位置/尺寸与底图偏移，不用重新编码图片；底图 item 永不删除
@@ -4276,6 +4418,10 @@ class ShotOverlay:
         self.crop_img = None
         self.live_img = self.bright
         self.live_bg_item = cv.create_image(0, 0, anchor="nw", image=self.bright)
+        self.live_sel_rect = cv.create_rectangle(
+            0, 0, max(1, cw - 1), max(1, ch - 1),
+            outline=C_ACCENT, width=2, tags=("sel_border",),
+        )
         self.live_mode = "annotate"
         self._cursor_now = "crosshair"
         cv.configure(cursor="crosshair")
@@ -4283,6 +4429,12 @@ class ShotOverlay:
         tk.Misc.tkraise(cv)
         self._redraw_ann()
         self._draw_handles()
+        self._ensure_sel_label()
+        self._draw_sel_label(x1, y1, cw, ch, flush=True)
+        try:
+            self.sel_lbl_win.lift(self.win)
+        except tk.TclError:
+            pass
 
         self._build_toolbar(x1, y1, cw, ch)
         self._keep_toolbar_top()
@@ -4353,11 +4505,10 @@ class ShotOverlay:
         if not flush:
             if pos == self._tb_req:
                 return
-            try:
-                tb.geometry(f"{tw}x{th}+{sx}+{sy}")
-                self._tb_req = pos
-            except tk.TclError:
-                pass
+            # 逐帧只做一次 Win32 同步移动，不把几何请求塞进 Tk 空闲队列；
+            # 透明分层窗口内容不变，移动时不会触发重绘闪烁。
+            self._move_toplevel_sync(tb, sx, sy)
+            self._tb_req = pos
             return
         if pos == self._tb_applied and pos == self._tb_req:
             return
@@ -4563,6 +4714,12 @@ class ShotOverlay:
             return
         x = max(0, min(self.sel[2] - 1, e.x))
         y = max(0, min(self.sel[3] - 1, e.y))
+        # 按住空格或落在顶部移动柄上：整体移动截屏框，不绘制标注也不改变大小
+        if self._space_down or self._move_grip_at(x, y) is not None:
+            self._cancel_text_entry()
+            self._cur_shape = None
+            self._start_move(e)
+            return
         # 先判断是否按在选区边框/四角手柄上：是则进入“调整截屏范围”模式。
         # 该模式不改动工具条的置顶/焦点（逐帧重设会导致工具条闪烁）
         h = self._handle_at(x, y)
@@ -4605,6 +4762,11 @@ class ShotOverlay:
                                            width=1, fill="#101010", stipple="gray50", tags=("ann",))
             shape = {"tool": tool, "color": self.color, "width": ANN_WIDTH.get(tool, 3),
                      "x0": sx, "y0": sy, "x1": sx, "y1": sy}
+        elif tool == "line":
+            item = cv.create_line(x, y, x, y, fill=self.color, width=ANN_WIDTH["line"],
+                                  capstyle=tk.ROUND, tags=("ann",))
+            shape = {"tool": tool, "color": self.color, "width": ANN_WIDTH["line"],
+                     "x0": sx, "y0": sy, "x1": sx, "y1": sy}
         elif tool == "arrow":
             item = cv.create_line(x, y, x, y, fill=self.color, width=ANN_WIDTH["arrow"],
                                   arrow=tk.LAST, arrowshape=(10, 12, 4), tags=("ann",))
@@ -4623,6 +4785,9 @@ class ShotOverlay:
 
     def _ann_drag(self, e):
         if self.state != "annotate" or self.sel is None:
+            return
+        if self._moving:
+            self._move_to(e.x_root, e.y_root)
             return
         if self._resizing is not None:
             self._resize_to(e.x, e.y)
@@ -4656,6 +4821,17 @@ class ShotOverlay:
 
     def _ann_release(self, e):
         cv = self.live_cv
+        if self._moving:
+            self._moving = False
+            self._mv_start = None
+            self._mv_sel = None
+            self._hover_handle = None
+            self._set_cv_cursor("fleur" if self._space_down else self._tool_cursor())
+            self._place_toolbar(flush=True)
+            if self.sel is not None:
+                self._draw_sel_label(*self.sel, flush=True)
+            self.win.after_idle(self._keep_toolbar_top)
+            return
         if self._resizing is not None:
             # 拖完选区：先把最后一次工具条几何落地，再轻提一次；不重复重设 topmost，避免闪一下
             self._resizing = None
@@ -4663,6 +4839,8 @@ class ShotOverlay:
             self._hover_handle = None
             self._set_cv_cursor(self._tool_cursor())
             self._place_toolbar(flush=True)
+            if self.sel is not None:
+                self._draw_sel_label(*self.sel, flush=True)
             self.win.after_idle(self._keep_toolbar_top)
             return
         self._keep_toolbar_top()
@@ -4688,8 +4866,8 @@ class ShotOverlay:
                                 abs(pts[2] - pts[0]) + abs(pts[3] - pts[1]) < 3):
                 cv.delete(item)
                 return
-        elif sh["tool"] == "arrow":
-            # 箭头保留起止点方向：不能像矩形那样把 x/y 各自排序，否则朝上/朝左画的箭头会掉头
+        elif sh["tool"] in ("line", "arrow"):
+            # 箭头/直线保留起止点方向：不能像矩形那样把 x/y 各自排序
             if abs(sh["x1"] - sh["x0"]) < 3 and abs(sh["y1"] - sh["y0"]) < 3:
                 cv.delete(item)
                 return
@@ -4715,6 +4893,8 @@ class ShotOverlay:
         cands = [cur]
         if cur.startswith("size_"):
             cands.append("sizing")
+        if cur == "fleur":
+            cands.extend(["size_all", "hand2"])
         cands.append("")
         for c in cands:
             if c == self._cursor_now:
@@ -4725,6 +4905,26 @@ class ShotOverlay:
                 return
             except tk.TclError:
                 continue
+
+    def _move_grip_rect(self):
+        """返回选区顶部中央移动柄的局部矩形 (x0, y0, x1, y1)，选区过小时返回 None。"""
+        if self.sel is None:
+            return None
+        cw, ch = self.sel[2], self.sel[3]
+        if cw < 42 or ch < 30:
+            return None
+        gw = min(40, cw - 10)
+        gh = 20 if ch >= 40 else 16
+        gx = (cw - gw) // 2
+        gy = 6 if ch >= 40 else 4
+        return gx, gy, gx + gw, gy + gh
+
+    def _move_grip_at(self, x: float, y: float):
+        r = self._move_grip_rect()
+        if r is None:
+            return None
+        x0, y0, x1, y1 = r
+        return r if x0 <= x <= x1 and y0 <= y <= y1 else None
 
     def _handle_at(self, x: float, y: float):
         """live_cv 局部坐标下判断是否落在选区四角/四边手柄上，返回 n/s/e/w/ne/nw/se/sw 或 None。"""
@@ -4778,10 +4978,18 @@ class ShotOverlay:
             my = ch // 2
             cv.create_rectangle(0, my - 8, 4, my + 8, **kw)
             cv.create_rectangle(cw - 4, my - 8, cw, my + 8, **kw)
-        try:
-            cv.tag_raise("handle")
-        except tk.TclError:
-            pass
+        grip = self._move_grip_rect()
+        if grip is not None:
+            gx0, gy0, gx1, gy1 = grip
+            cv.create_polygon(_rr_points(gx0, gy0, gx1, gy1, 7),
+                              fill="#ffffff", outline=C_ACCENT, width=1,
+                              tags=("handle", "move_grip"))
+            gcx, gcy = (gx0 + gx1) / 2.0, (gy0 + gy1) / 2.0
+            cv.create_line(gcx - 6, gcy, gcx + 6, gcy, fill=C_ACCENT, width=1.3,
+                           arrow=tk.BOTH, arrowshape=(4, 4, 2), tags=("handle", "move_grip"))
+            cv.create_line(gcx, gcy - 4, gcx, gcy + 4, fill=C_ACCENT, width=1.3,
+                           arrow=tk.BOTH, arrowshape=(4, 4, 2), tags=("handle", "move_grip"))
+        self._raise_live_chrome()
 
     def _resize_to(self, lx: float, ly: float):
         """按拖动的角/边从起始选区算出新范围并实时应用（夹在屏幕内、不小于最小尺寸）。"""
@@ -4832,8 +5040,74 @@ class ShotOverlay:
                 cv.move("ann", -dx, -dy)
         except tk.TclError:
             return
+        try:
+            if self.live_sel_rect is not None:
+                cv.coords(self.live_sel_rect, 0, 0, max(1, cw - 1), max(1, ch - 1))
+        except tk.TclError:
+            pass
         self._draw_handles()
-        self._show_sel(X0, Y0, X1, Y1)
+        self._draw_sel_label(X0, Y0, cw, ch)
+        self._place_toolbar(flush=False)
+
+    # ---- 选区整体移动：拖顶部移动柄或按住空格在选区内拖动 ----
+    def _start_move(self, e):
+        if self.sel is None:
+            return
+        self._moving = True
+        self._resizing = None
+        self._rs_start = None
+        self._hover_handle = None
+        self._mv_start = (int(e.x_root), int(e.y_root))
+        self._mv_sel = self.sel
+        self._set_cv_cursor("fleur")
+
+    def _move_to(self, rx: int, ry: int):
+        if (not self._moving or self._mv_start is None or
+                self._mv_sel is None or self.sel is None):
+            return
+        sx, sy, cw, ch = self._mv_sel
+        dx = int(rx) - self._mv_start[0]
+        dy = int(ry) - self._mv_start[1]
+        nx = max(0, min(self.w - cw, sx + dx))
+        ny = max(0, min(self.h - ch, sy + dy))
+        if nx == self.sel[0] and ny == self.sel[1]:
+            return
+        self._apply_move(nx, ny)
+
+    def _apply_move(self, X0: int, Y0: int):
+        """整体移动选区：画布与底图/标注按同一增量平移，标注锚定屏幕坐标不变。
+
+        Tk 的 place 几何请求要到空闲时才落地，若与画布图元平移分属不同帧，
+        整块选区会出现“内容先移、窗口后跟”的抖动；这里在提交 place 目标后
+        立即用 SetWindowPos 同步移动子画布窗口，使窗口位置与画布内容同一帧生效。
+        移动不改变尺寸，因此无需重建手柄。
+        """
+        old = self.sel
+        if old is None:
+            return
+        cw, ch = old[2], old[3]
+        dx, dy = X0 - old[0], Y0 - old[1]
+        if not dx and not dy:
+            return
+        self.sel = (X0, Y0, cw, ch)
+        cv = self.live_cv
+        try:
+            if self.live_bg_item is not None:
+                cv.move(self.live_bg_item, -dx, -dy)
+            cv.move("ann", -dx, -dy)
+            cv.place(x=X0, y=Y0, width=cw, height=ch)
+            # 先把平移后的画布内容真正刷到窗口表面，再同步移动窗口；
+            # 否则窗口已经到新位置、画布仍是上一帧的截图偏移，拖动时内容会一帧一帧回弹抖动。
+            # 实测同步重绘约 0.6~1.2 ms，足够跟手。
+            cv.update_idletasks()
+            user32.SetWindowPos(
+                c_void(cv.winfo_id()), None, X0, Y0, 0, 0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        except Exception:
+            logging.exception("移动选区画布失败")
+            return
+        self._draw_sel_label(X0, Y0, cw, ch)
         self._place_toolbar(flush=False)
 
     # ---- 标注图形重绘 / 橡皮擦命中测试 ----
@@ -4851,10 +5125,7 @@ class ShotOverlay:
         ox, oy = self.sel[0], self.sel[1]
         for sh in self.shapes:
             self._draw_shape_item(cv, sh, ox, oy)
-        try:
-            cv.tag_raise("handle")
-        except tk.TclError:
-            pass
+        self._raise_live_chrome()
 
     @staticmethod
     def _draw_shape_item(cv: tk.Canvas, sh: dict, ox: int = 0, oy: int = 0) -> None:
@@ -4870,6 +5141,10 @@ class ShotOverlay:
             cv.create_rectangle(sh["x0"] - ox, sh["y0"] - oy, sh["x1"] - ox, sh["y1"] - oy,
                                 outline="#ffffff", dash=(3, 2), width=1, fill="#101010",
                                 stipple="gray50", tags=("ann",))
+        elif tool == "line":
+            cv.create_line(sh["x0"] - ox, sh["y0"] - oy, sh["x1"] - ox, sh["y1"] - oy,
+                           fill=col, width=sh.get("width", 3),
+                           capstyle=tk.ROUND, tags=("ann",))
         elif tool == "arrow":
             cv.create_line(sh["x0"] - ox, sh["y0"] - oy, sh["x1"] - ox, sh["y1"] - oy, fill=col,
                            width=sh.get("width", 3), arrow=tk.LAST, arrowshape=(10, 12, 4), tags=("ann",))
@@ -4906,6 +5181,8 @@ class ShotOverlay:
         if tool == "text":
             return (sh["x"] - r <= x <= sh["x"] + sh.get("w", 48) + r and
                     sh["y"] - r <= y <= sh["y"] + sh.get("h", ANN_TEXT_SIZE + 6) + r)
+        if tool == "line":
+            return ShotOverlay._seg_dist(x, y, sh["x0"], sh["y0"], sh["x1"], sh["y1"]) <= pad
         x0, x1 = sorted((sh["x0"], sh["x1"]))
         y0, y1 = sorted((sh["y0"], sh["y1"]))
         return x0 - pad <= x <= x1 + pad and y0 - pad <= y <= y1 + pad
@@ -5057,6 +5334,21 @@ class ShotOverlay:
             return self._redo()
         return None
 
+    def _key_space_down(self, e=None):
+        if (self.state == "annotate" and self._text_entry is None
+                and not self._cur_shape and not self._resizing and not self._moving):
+            self._space_down = True
+            self._set_cv_cursor("fleur")
+        return None
+
+    def _key_space_up(self, e=None):
+        if self._space_down:
+            self._space_down = False
+            if (self.state == "annotate" and not self._cur_shape
+                    and not self._resizing and not self._moving):
+                self._set_cv_cursor(self._tool_cursor())
+        return None
+
     # ---- 完成 / 复制 / 保存 / 取消 ----
     def _finish(self, action: str):
         if self.state != "annotate" or self.sel is None:
@@ -5118,6 +5410,23 @@ class ShotOverlay:
                 tb.destroy()
             except tk.TclError:
                 pass
+        lw, self.sel_lbl_win = self.sel_lbl_win, None
+        self.sel_lbl_cv = None
+        self._sel_lbl_bg_item = None
+        self._sel_lbl_txt_item = None
+        self._sel_lbl_font = None
+        self._sel_lbl_text = ""
+        self._sel_lbl_pos = None
+        if lw is not None:
+            try:
+                lw.withdraw()
+            except tk.TclError:
+                pass
+            try:
+                lw.destroy()
+            except tk.TclError:
+                pass
+        self.live_sel_rect = None
         cv = self.live_cv
         try:
             cv.delete("all")
@@ -5139,6 +5448,10 @@ class ShotOverlay:
         self._resizing = None
         self._rs_start = None
         self._hover_handle = None
+        self._moving = False
+        self._mv_start = None
+        self._mv_sel = None
+        self._space_down = False
         self._cursor_now = ""
         self.orig_crop = None
         self.dragging = False
@@ -5168,7 +5481,7 @@ class ShotOverlay:
 
         # 收集需要强制重绘的屏幕区域，清除关闭覆盖层后的边框/放大镜残影
         rects = []
-        for w in (self.toolbar, self.loupe):
+        for w in (self.toolbar, self.loupe, self.sel_lbl_win):
             if w is not None:
                 try:
                     if w.winfo_viewable():
@@ -5191,7 +5504,7 @@ class ShotOverlay:
                 pass
         self._all_binds.clear()
 
-        for w in (self.toolbar, self.loupe, self.win):
+        for w in (self.toolbar, self.loupe, self.sel_lbl_win, self.win):
             if w is None:
                 continue
             try:
@@ -5202,7 +5515,7 @@ class ShotOverlay:
             self.win.update_idletasks()
         except tk.TclError:
             pass
-        for w in (self.toolbar, self.loupe, self.win):
+        for w in (self.toolbar, self.loupe, self.sel_lbl_win, self.win):
             if w is None:
                 continue
             try:
@@ -5961,6 +6274,12 @@ def selftest() -> int:
                                     "x0": 5, "y0": 30, "x1": 45, "y1": 10})
     blue = sum(1 for i in range(0, len(b_arrow), 3) if b_arrow[i + 2] == 255 and b_arrow[i] == 0)
     assert blue > 50, blue
+    b_line = bytearray(base)
+    rasterize_shape(b_line, W, H, {"tool": "line", "color": "#00ffff", "width": 3,
+                                   "x0": 5, "y0": 30, "x1": 45, "y1": 10})
+    cyan = sum(1 for i in range(0, len(b_line), 3)
+               if b_line[i + 1] > 200 and b_line[i + 2] > 200)
+    assert cyan > 50, cyan
     b3 = bytearray(base)
     rasterize_shape(b3, W, H, {"tool": "marker", "color": "#ffff00", "width": 10,
                                "pts": [10, 10, 40, 10]})
@@ -5992,7 +6311,11 @@ def selftest() -> int:
     assert not ShotOverlay._shape_hit({"tool": "rect", "x0": 5, "y0": 5, "x1": 40, "y1": 25}, 20, 60, 4)
     assert ShotOverlay._shape_hit({"tool": "pen", "pts": [5, 5, 15, 5, 25, 5], "width": 3}, 15, 9, 4)
     assert not ShotOverlay._shape_hit({"tool": "pen", "pts": [5, 5, 15, 5, 25, 5], "width": 3}, 15, 20, 4)
-    print("[7] 标注光栅化 OK（矩形/椭圆/箭头/画笔/荧光笔/马赛克/文字/橡皮擦命中）")
+    assert ShotOverlay._shape_hit({"tool": "line", "x0": 5, "y0": 30, "x1": 45, "y1": 10,
+                                   "width": 3}, 25, 20, 4)
+    assert not ShotOverlay._shape_hit({"tool": "line", "x0": 5, "y0": 30, "x1": 45, "y1": 10,
+                                       "width": 3}, 5, 10, 4)
+    print("[7] 标注光栅化 OK（矩形/椭圆/直线/箭头/画笔/荧光笔/马赛克/文字/橡皮擦命中）")
 
     # 8) 计算器 / CF_HDROP
     assert calc_lookup("1+2*3") == "7"
