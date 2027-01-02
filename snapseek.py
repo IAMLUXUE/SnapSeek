@@ -937,9 +937,17 @@ def _hr_check(hr, what: str):
     return hr
 
 
+_VFUNC_CACHE: dict = {}
+
 def _com_vcall(obj, index: int, restype, argtypes, *args):
+    # 缓存 ctypes 函数原型：每帧多次 COM 调用时不再重复创建 WINFUNCTYPE 类
+    key = (restype, tuple(argtypes) if argtypes else ())
+    fn_type = _VFUNC_CACHE.get(key)
+    if fn_type is None:
+        fn_type = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *key[1])
+        _VFUNC_CACHE[key] = fn_type
     vtbl = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
-    fn = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[index])
+    fn = fn_type(vtbl[index])
     return fn(obj, *args)
 
 
@@ -4170,7 +4178,7 @@ class Searcher:
         self.db_path = str(db_path)
         self.conn: sqlite3.Connection | None = None
         self._dv = None            # 上次在主连接上看到的 PRAGMA data_version
-        self._mem = None           # 紧凑快照：(low_blob, offs, ids, trigram_buckets)
+        self._mem = None           # 紧凑快照：(low_blob, offs, ids, bucket_offs, flat_trigram_rows)
         self._mem_building = False
         self._last_warm = 0.0
         self._cache: dict[tuple[str, int], list] = {}
@@ -4251,14 +4259,11 @@ class Searcher:
             low = bytearray()
             offs = array.array("I")
             ids = array.array("I")
-            buckets: list[array.array | None] = [None] * self.TRIGRAM_BUCKETS
             append_off = offs.append
             append_id = ids.append
             extend = low.extend
             low_append = low.append
-            mask = self.TRIGRAM_MASK
             pos = 0
-            row_i = 0
             for rid, name_lower in cur:
                 b = name_lower.encode("utf-8")
                 append_off(pos)
@@ -4266,22 +4271,44 @@ class Searcher:
                 extend(b)
                 low_append(10)
                 pos += len(b) + 1
-                lb = len(b)
-                # 每个名称的每个连续 3 字节哈希到 65536 个桶；多桶哈希冲突只增加候选，
-                # 查询阶段仍用 bytes.find 精确校验，不会产生误报。
-                for j in range(lb - 2):
-                    k = ((b[j] * 31 + b[j + 1]) * 31 + b[j + 2]) & mask
-                    a = buckets[k]
-                    if a is None:
-                        buckets[k] = array.array("I", (row_i,))
-                    else:
-                        a.append(row_i)
-                row_i += 1
             append_off(pos)
             ver2 = c.execute("PRAGMA data_version").fetchone()[0]
             if ver != ver2:
                 return  # 读取期间索引线程提交了新数据：本次放弃，避免装入半新半旧的快照
-            self._mem = (low, offs, ids, buckets)
+            # 用 CSR 扁平数组保存 trigram 倒排：65536 个桶的边界 + 一整块 uint32 行号。
+            # 与每桶一个 array 对象相比，消除近 4 万个 Python 对象及数组预留容量，显著降低常驻内存；
+            # 查询阶段仍用 bytes.find 精确校验，不会产生误报。
+            mask = self.TRIGRAM_MASK
+            nb = self.TRIGRAM_BUCKETS
+            nrows = len(offs) - 1
+            counts = array.array("I", [0]) * nb
+            blob = low
+            for row_i in range(nrows):
+                st = offs[row_i]
+                en = offs[row_i + 1] - 1
+                for j in range(st, en - 2):
+                    k = ((blob[j] * 31 + blob[j + 1]) * 31 + blob[j + 2]) & mask
+                    counts[k] += 1
+            bucket_offs = array.array("I", [0]) * (nb + 1)
+            total = 0
+            for k in range(nb):
+                bucket_offs[k] = total
+                total += counts[k]
+            bucket_offs[nb] = total
+            pos_arr = array.array("I", bucket_offs[:nb])
+            flat = array.array("I", [0]) * total
+            for row_i in range(nrows):
+                st = offs[row_i]
+                en = offs[row_i + 1] - 1
+                for j in range(st, en - 2):
+                    k = ((blob[j] * 31 + blob[j + 1]) * 31 + blob[j + 2]) & mask
+                    p = pos_arr[k]
+                    flat[p] = row_i
+                    pos_arr[k] = p + 1
+            ver2 = c.execute("PRAGMA data_version").fetchone()[0]
+            if ver != ver2:
+                return
+            self._mem = (low, offs, ids, bucket_offs, flat)
         except Exception:
             logging.exception("搜索内存快照构建失败")
         finally:
@@ -4345,7 +4372,7 @@ class Searcher:
         ).fetchall()
 
     def _mem_search(self, snap, q: str, limit: int):
-        blob, offs, ids, buckets = snap
+        blob, offs, ids, bucket_offs, flat = snap
         tokens = q.split()
         if not tokens:
             return []
@@ -4412,25 +4439,27 @@ class Searcher:
             if all(len(t) < 3 for t in token_bytes):
                 return None
             # 选所有可用 trigram 桶中最短的一个做候选集
-            best_bucket = None
+            best_start = best_end = 0
             best_len = 1 << 60
             for tb in token_bytes:
                 if len(tb) < 3:
                     continue
                 for j in range(len(tb) - 2):
                     k = ((tb[j] * 31 + tb[j + 1]) * 31 + tb[j + 2]) & self.TRIGRAM_MASK
-                    a = buckets[k]
-                    if a is None:
+                    a = bucket_offs[k]
+                    b = bucket_offs[k + 1]
+                    if a == b:
                         return out
-                    la = len(a)
+                    la = b - a
                     if la < best_len:
-                        best_bucket = a
+                        best_start, best_end = a, b
                         best_len = la
-            if not best_bucket:
+            if best_len == 0:
                 return out
             single = len(token_bytes) == 1
             tb0 = token_bytes[0]
-            for i in best_bucket:
+            for pos in range(best_start, best_end):
+                i = flat[pos]
                 if i in seen:
                     continue
                 st = offs_get[i]
