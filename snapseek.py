@@ -67,21 +67,6 @@ import winreg
 import zlib
 from pathlib import Path
 
-import ctypes
-import ctypes.wintypes as wt
-import logging
-import math
-import os
-import queue
-import struct
-import sys
-import tempfile
-import threading
-import time
-import winreg
-import zlib
-from pathlib import Path
-
 import tkinter as tk
 import tkinter.font as tkfont
 
@@ -442,6 +427,9 @@ IMAGE_ICON = 1
 LR_LOADFROMFILE = 0x0010
 IDI_APPLICATION = 32512
 TRAY_UID = 1
+WM_TIMER = 0x0113
+TRAY_RETRY_TIMER_ID = 1
+TRAY_RETRY_MS = 2000
 
 
 class GUID(ctypes.Structure):
@@ -499,6 +487,12 @@ user32.DestroyWindow.restype = wt.BOOL
 user32.LoadImageW.argtypes = [c_void, wt.LPCWSTR, wt.UINT, c_int, c_int, wt.UINT]
 user32.LoadImageW.restype = c_void
 user32.LoadIconW.argtypes = [c_void, c_void]
+user32.RegisterWindowMessageW.argtypes = [wt.LPCWSTR]
+user32.RegisterWindowMessageW.restype = wt.UINT
+user32.SetTimer.argtypes = [c_void, ctypes.c_size_t, wt.UINT, c_void]
+user32.SetTimer.restype = ctypes.c_size_t
+user32.KillTimer.argtypes = [c_void, ctypes.c_size_t]
+user32.KillTimer.restype = wt.BOOL
 
 # --- 贴图分层显示窗口（UpdateLayeredWindow 原子提交几何 + 像素 + 透明度） ---
 class BLENDFUNCTION(ctypes.Structure):
@@ -613,6 +607,10 @@ user32.GetWindowThreadProcessId.restype = wt.DWORD
 user32.PostMessageW.argtypes = [c_void, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
 user32.GetCursorPos.restype = wt.BOOL
+user32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
+user32.MonitorFromPoint.restype = c_void
+user32.GetMonitorInfoW.argtypes = [c_void, c_void]
+user32.GetMonitorInfoW.restype = wt.BOOL
 user32.PostQuitMessage.argtypes = [c_int]
 user32.TranslateMessage.argtypes = [ctypes.POINTER(wt.MSG)]
 user32.DispatchMessageW.argtypes = [ctypes.POINTER(wt.MSG)]
@@ -1655,6 +1653,7 @@ class TrayIcon(threading.Thread):
         self.ok = False
         self._nid: NOTIFYICONDATAW | None = None
         self._proc = None
+        self._taskbar_created_msg = 0
 
     def run(self) -> None:
         try:
@@ -1671,6 +1670,7 @@ class TrayIcon(threading.Thread):
         wc.hInstance = hinst
         wc.lpszClassName = "SnapSeekTrayWnd"
         user32.RegisterClassExW(ctypes.byref(wc))
+        self._taskbar_created_msg = user32.RegisterWindowMessageW("TaskbarCreated")
         self.hwnd = user32.CreateWindowExW(
             0, "SnapSeekTrayWnd", APP_NAME, 0, 0, 0, 0, 0, None, None, hinst, None)
         if not self.hwnd:
@@ -1689,28 +1689,8 @@ class TrayIcon(threading.Thread):
         if not him:
             him = user32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION))
         self.hicon = him
-
-        nid = NOTIFYICONDATAW()
-        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
-        nid.hWnd = self.hwnd
-        nid.uID = TRAY_UID
-        flags = NIF_MESSAGE | NIF_ICON | NIF_TIP
-        nid.uCallbackMessage = WM_TRAY_CALLBACK
-        nid.hIcon = him
-        nid.szTip = "SnapSeek · F1 截图 / 双击 Ctrl 搜索"
-        # 首次启动弹一个气泡提示（Windows 11 可能折叠为通知），告知已最小化到右下角
-        flags |= NIF_INFO
-        nid.szInfoTitle = APP_NAME
-        nid.szInfo = "已最小化到右下角托盘。按 F1 截图，双击 Ctrl 搜索；右键托盘图标可退出。"
-        nid.dwInfoFlags = NIIF_INFO
-        nid.uFlags = flags
-        ok = shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
-        self.ok = bool(ok)
-        if ok:
-            self._nid = nid
-            logging.info("托盘图标已添加")
-        else:
-            logging.warning("托盘图标添加失败 err=%s", ctypes.get_last_error())
+        # 首次启动带气泡提示；若开机自启时 Explorer 尚未就绪导致添加失败，交给 WM_TIMER 重试
+        self._add_icon(show_balloon=True)
 
         msg = wt.MSG()
         while True:
@@ -1721,8 +1701,56 @@ class TrayIcon(threading.Thread):
             user32.DispatchMessageW(ctypes.byref(msg))
         logging.info("托盘线程结束")
 
+    def _add_icon(self, show_balloon: bool = False) -> bool:
+        """添加托盘图标；失败时为宿主窗口设置重试定时器，成功则停止重试。"""
+        if not self.hwnd:
+            return False
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.hWnd = self.hwnd
+        nid.uID = TRAY_UID
+        nid.uCallbackMessage = WM_TRAY_CALLBACK
+        nid.hIcon = self.hicon
+        nid.szTip = "SnapSeek · F1 截图 / 双击 Ctrl 搜索"
+        flags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        if show_balloon:
+            flags |= NIF_INFO
+            nid.szInfoTitle = APP_NAME
+            nid.szInfo = "已最小化到右下角托盘。按 F1 截图，双击 Ctrl 搜索；右键托盘图标可退出。"
+            nid.dwInfoFlags = NIIF_INFO
+        nid.uFlags = flags
+        ok = bool(shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)))
+        if ok:
+            self._nid = nid
+            self.ok = True
+            try:
+                user32.KillTimer(self.hwnd, TRAY_RETRY_TIMER_ID)
+            except Exception:
+                pass
+            logging.info("托盘图标已添加（show_balloon=%s）", show_balloon)
+            return True
+        self._nid = None
+        self.ok = False
+        logging.warning("托盘图标添加失败 err=%s，%dms 后重试",
+                        ctypes.get_last_error(), TRAY_RETRY_MS)
+        try:
+            user32.SetTimer(self.hwnd, TRAY_RETRY_TIMER_ID, TRAY_RETRY_MS, None)
+        except Exception:
+            logging.exception("设置托盘图标重试定时器失败")
+        return False
+
     def _wndproc(self, hwnd, msg, wparam, lparam):
         try:
+            if self._taskbar_created_msg and msg == self._taskbar_created_msg:
+                # Explorer 重启后旧托盘图标注册失效，需要重新添加；失败会进入定时重试
+                logging.info("收到 TaskbarCreated，重新添加托盘图标")
+                self._nid = None
+                self.ok = False
+                self._add_icon(show_balloon=False)
+                return 0
+            if msg == WM_TIMER and int(wparam) == TRAY_RETRY_TIMER_ID:
+                self._add_icon(show_balloon=False)
+                return 0
             if msg == WM_TRAY_CALLBACK:
                 ev = int(lparam) & 0xFFFF
                 if ev in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
@@ -1736,6 +1764,10 @@ class TrayIcon(threading.Thread):
                 return 0
             elif msg == WM_DESTROY:
                 self._remove_icon()
+                try:
+                    user32.KillTimer(hwnd, TRAY_RETRY_TIMER_ID)
+                except Exception:
+                    pass
                 user32.PostQuitMessage(0)
                 return 0
         except Exception:
@@ -1830,6 +1862,35 @@ def _entry_kind(e: os.DirEntry):
     if stat.S_ISREG(st.st_mode):
         return "file", st
     return None, None
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("rcMonitor", wt.RECT),
+        ("rcWork", wt.RECT),
+        ("dwFlags", wt.DWORD),
+    ]
+
+
+MONITOR_DEFAULTTONEAREST = 2
+
+
+def monitor_work_area_at(x: int, y: int) -> tuple[int, int, int, int]:
+    """返回坐标所在显示器的工作区 (left, top, right, bottom)，不含任务栏；失败时退回虚拟屏幕。"""
+    try:
+        pt = wt.POINT(int(x), int(y))
+        hmon = user32.MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        if hmon:
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                r = mi.rcWork
+                return int(r.left), int(r.top), int(r.right), int(r.bottom)
+    except Exception:
+        pass
+    vx, vy, vw, vh = virtual_screen()
+    return vx, vy, vx + vw, vy + vh
 
 
 def default_roots() -> list[str]:
@@ -2000,6 +2061,7 @@ class Indexer:
         " size INTEGER,"
         " mtime INTEGER);"
         "CREATE INDEX IF NOT EXISTS idx_files_parent ON files(parent);"
+        "CREATE INDEX IF NOT EXISTS idx_files_name_lower ON files(name_lower);"
         "CREATE TABLE IF NOT EXISTS dirs(path TEXT PRIMARY KEY, mtime INTEGER);"
         "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);"
     )
@@ -2017,13 +2079,22 @@ class Indexer:
         self._change_thread: threading.Thread | None = None
         self._watcher_failed = False
         self._last_fallback = 0.0
+        self._fallback_pending = False
         self.generation = 0
 
     def start(self, full: bool = False) -> bool:
-        """在后台线程启动一次扫描，并确保目录监听已启动。"""
+        """在后台线程启动一次扫描，并确保目录监听已启动。返回是否成功抢到扫描锁。"""
         self._ensure_watching()
-        t = threading.Thread(target=self._worker, args=(full,), daemon=True, name="indexer")
-        t.start()
+        if not self._lock.acquire(blocking=False):
+            logging.info("索引线程正忙，忽略本次请求")
+            return False
+        try:
+            t = threading.Thread(target=self._worker, args=(full, True),
+                                 daemon=True, name="indexer")
+            t.start()
+        except Exception:
+            self._lock.release()
+            raise
         return True
 
     def stop(self) -> None:
@@ -2112,22 +2183,32 @@ class Indexer:
                 self._apply_watch_batch(dirs, purges)
             if need_fallback:
                 self._maybe_fallback_scan(force=True)
+            self._maybe_fallback_scan()
 
     def _maybe_fallback_scan(self, force: bool = False) -> None:
-        """监听失败时每 60s 兜底一次全量增量扫描；缓冲区溢出时立即校准（限频）。"""
+        """监听失败时每 60s 兜底一次全量增量扫描；缓冲区溢出时立即校准（限频）。
+        如果此时扫描线程正忙，保留 _fallback_pending，等线程空闲后继续重试，避免校准丢失。"""
         now = time.time()
-        interval = 10.0 if force else 60.0
-        if not force and not self._watcher_failed:
+        if not force and not self._watcher_failed and not self._fallback_pending:
             return
+        urgent = force or self._fallback_pending
+        interval = 10.0 if urgent else 60.0
         if now - self._last_fallback < interval:
             return
         self._last_fallback = now
-        logging.info("触发索引兜底扫描 watcher_failed=%s force=%s",
-                     self._watcher_failed, force)
+        if force:
+            self._fallback_pending = True
+        logging.info("触发索引兜底扫描 watcher_failed=%s force=%s pending=%s",
+                     self._watcher_failed, force, self._fallback_pending)
         try:
-            self.start()
+            started = self.start()
         except Exception:
             logging.exception("启动兜底扫描失败")
+            started = False
+        if started:
+            self._fallback_pending = False
+        else:
+            logging.info("索引线程正忙，兜底扫描保留待重试")
 
     def _purge_subtree(self, conn: sqlite3.Connection, path: str) -> int:
         """删除某个已删除/重命名旧路径对应的目录与文件记录（含整个子树）。"""
@@ -2270,8 +2351,8 @@ class Indexer:
             conn.commit()
         return changed_rows
 
-    def _worker(self, full: bool) -> None:
-        if not self._lock.acquire(blocking=False):
+    def _worker(self, full: bool, lock_held: bool = False) -> None:
+        if not lock_held and not self._lock.acquire(blocking=False):
             logging.info("索引线程正忙，忽略本次请求")
             return
         conn = None
@@ -2505,18 +2586,13 @@ class Searcher:
         self._build_mem()
 
     def _build_mem(self) -> None:
+        """在独立只读连接上构建快照；不触碰工作连接，可安全在后台线程执行。"""
         c = None
         try:
             if not os.path.exists(self.db_path):
                 return
-            conn = self._ensure()
-            dv0 = None
-            if conn is not None:
-                try:
-                    dv0 = conn.execute("PRAGMA data_version").fetchone()[0]
-                except sqlite3.Error:
-                    conn = None
             c = sqlite3.connect(self.db_path, timeout=2)
+            c.execute("PRAGMA query_only=ON")
             ver = c.execute("PRAGMA data_version").fetchone()[0]
             # 流式读取单列，避免 fetchall() 一次性构造 24 万个 Python 元组；
             # low_blob 为小写名称按 \n 分隔的整块字节，offs 为每行起始偏移，ids 为数据库行号。
@@ -2554,14 +2630,6 @@ class Searcher:
             ver2 = c.execute("PRAGMA data_version").fetchone()[0]
             if ver != ver2:
                 return  # 读取期间索引线程提交了新数据：本次放弃，避免装入半新半旧的快照
-            if conn is not None:
-                try:
-                    dv1 = conn.execute("PRAGMA data_version").fetchone()[0]
-                except sqlite3.Error:
-                    dv1 = None
-                if dv1 is None or dv0 != dv1:
-                    return  # 构建期间主连接观察到提交，丢弃旧快照
-                self._dv = dv1
             self._mem = (low, offs, ids, buckets)
         except Exception:
             logging.exception("搜索内存快照构建失败")
@@ -2613,12 +2681,43 @@ class Searcher:
             self._cache.pop(old, None)
         return res
 
+    @staticmethod
+    def _prefix_rows(conn, q: str, limit: int):
+        """按 name_lower 索引取精确/前缀匹配；用于保证常见短词不会因候选上限漏掉精确项。"""
+        upper = q + "\U0010ffff"
+        return conn.execute(
+            "SELECT id, name, parent, is_dir FROM files"
+            " WHERE name_lower >= ? AND name_lower < ?"
+            " ORDER BY CASE WHEN name_lower = ? THEN 0 ELSE 1 END,"
+            " length(name_lower), parent LIMIT ?",
+            (q, upper, q, limit),
+        ).fetchall()
+
     def _mem_search(self, snap, q: str, limit: int):
         blob, offs, ids, buckets = snap
         tokens = q.split()
         if not tokens:
             return []
         token_bytes = [t.encode("utf-8") for t in tokens]
+        conn = self._ensure()
+        if conn is None:
+            return None
+        out: list[tuple[str, str, bool]] = []
+        seen_paths: set[str] = set()
+        if len(token_bytes) == 1:
+            try:
+                prefix_rows = self._prefix_rows(conn, q, limit)
+            except sqlite3.Error:
+                logging.exception("前缀搜索失败，回退 SQLite")
+                return None
+            for _rid, name, parent, is_dir in prefix_rows:
+                path = os.path.join(parent, name)
+                if path not in seen_paths:
+                    seen_paths.add(path)
+                    out.append((name, path, is_dir))
+            if len(out) >= limit:
+                return out[:limit]
+
         n = len(offs) - 1
         cap = self.CAND_LIMIT
         qb = q.encode("utf-8")
@@ -2671,13 +2770,13 @@ class Searcher:
                     k = ((tb[j] * 31 + tb[j + 1]) * 31 + tb[j + 2]) & self.TRIGRAM_MASK
                     a = buckets[k]
                     if a is None:
-                        return []
+                        return out
                     la = len(a)
                     if la < best_len:
                         best_bucket = a
                         best_len = la
             if not best_bucket:
-                return []
+                return out
             single = len(token_bytes) == 1
             tb0 = token_bytes[0]
             for i in best_bucket:
@@ -2710,14 +2809,11 @@ class Searcher:
                     break
 
         if not keys:
-            return []
+            return out
         keys.sort()
-        top_ids = []
-        for key in keys[:limit]:
-            top_ids.append(ids[key & i_mask])
-        conn = self._ensure()
-        if conn is None or not top_ids:
-            return None if conn is None else []
+        top_ids = [ids[key & i_mask] for key in keys[:limit]]
+        if not top_ids:
+            return out
         ph = ",".join("?" * len(top_ids))
         try:
             rows = conn.execute(
@@ -2727,35 +2823,66 @@ class Searcher:
             logging.exception("内存搜索回表失败，回退 SQLite")
             return None
         rowmap = {r[0]: (r[1], r[2], r[3]) for r in rows}
-        out = []
         for rid in top_ids:
             row = rowmap.get(rid)
-            if row is not None:
-                name, parent, is_dir = row
-                out.append((name, os.path.join(parent, name), is_dir))
-        return out
+            if row is None:
+                continue
+            name, parent, is_dir = row
+            path = os.path.join(parent, name)
+            if path in seen_paths:
+                continue
+            seen_paths.add(path)
+            out.append((name, path, is_dir))
+            if len(out) >= limit:
+                break
+        return out[:limit]
 
     @staticmethod
     def _sql_search(conn, q: str, limit: int):
         tokens = q.split()
+        out: list[tuple[str, str, bool]] = []
+        seen_paths: set[str] = set()
+        # 单关键词先用 name_lower 索引取出全部精确/前缀匹配，避免下面候选截断遗漏
+        if len(tokens) == 1:
+            try:
+                prefix_rows = Searcher._prefix_rows(conn, q, limit)
+            except sqlite3.Error:
+                logging.exception("搜索失败")
+                return []
+            for _rid, name, parent, is_dir in prefix_rows:
+                path = os.path.join(parent, name)
+                if path not in seen_paths:
+                    seen_paths.add(path)
+                    out.append((name, path, is_dir))
+            if len(out) >= limit:
+                return out[:limit]
         where = " AND ".join(["instr(name_lower, ?) > 0"] * len(tokens))
-        # 两阶段：内层先截取最多 800 个候选行（避免对上百万匹配行整体排序），
+        # 两阶段：内层截取候选行（避免对上百万匹配行整体排序），
         # 外层再按 精确匹配 / 前缀匹配 / 名字长度 排序取前 limit 条。
         # 用 instr 子串判断替代 LIKE '%..%'（免通配符转义，SQLite 内部字节查找更快）
+        cand_limit = 800 + len(out)
         sql = (
             "SELECT name, parent, is_dir FROM ("
-            " SELECT name, parent, is_dir, name_lower FROM files WHERE " + where + " LIMIT 800"
+            " SELECT name, parent, is_dir, name_lower FROM files WHERE " + where + " LIMIT ?"
             ") ORDER BY CASE WHEN name_lower = ? THEN 0"
             " WHEN instr(name_lower, ?) = 1 THEN 1 ELSE 2 END,"
             " length(name), parent LIMIT ?"
         )
-        params = list(tokens) + [q, q, limit]
+        params = list(tokens) + [cand_limit, q, q, limit]
         try:
             rows = conn.execute(sql, params).fetchall()
         except sqlite3.Error:
             logging.exception("搜索失败")
             return []
-        return [(name, os.path.join(parent, name), is_dir) for name, parent, is_dir in rows]
+        for name, parent, is_dir in rows:
+            path = os.path.join(parent, name)
+            if path in seen_paths:
+                continue
+            seen_paths.add(path)
+            out.append((name, path, is_dir))
+            if len(out) >= limit:
+                break
+        return out[:limit]
 
 
 # ==========================================================================
@@ -3946,7 +4073,6 @@ class ShotOverlay:
         self.shapes: list[dict] = []
         self.undo_stack: list[list[dict]] = []
         self.redo_stack: list[list[dict]] = []
-        self.orig_crop: bytes | None = None
         self._cur_shape: dict | None = None
         self._cur_item = None
         self.toolbar: tk.Toplevel | None = None
@@ -4395,7 +4521,6 @@ class ShotOverlay:
         self.sel = (x1, y1, cw, ch)
         self._hide_loupe()
         self._hide_sel()
-        self.orig_crop = crop_rgb(self.rgb, self.w, x1, y1, cw, ch)
         self.shapes = []
         self.undo_stack = []
         self.redo_stack = []
@@ -5453,7 +5578,6 @@ class ShotOverlay:
         self._mv_sel = None
         self._space_down = False
         self._cursor_now = ""
-        self.orig_crop = None
         self.dragging = False
         self.dirty = False
         self.state = "select"
@@ -5583,6 +5707,63 @@ def start_menu_apps() -> list[tuple[str, str]]:
     return apps
 
 
+class _PaletteSearchWorker:
+    """搜索面板专用后台线程：独占一个 Searcher 实例和 SQLite 只读连接，避免查询阻塞 Tk 主线程。"""
+
+    def __init__(self, db_path):
+        self.db_path = db_path
+        self._req: "queue.Queue" = queue.Queue()
+        self._res: "queue.Queue" = queue.Queue()
+        self._thread = threading.Thread(target=self._run, daemon=True, name="palette-search")
+        self._thread.start()
+
+    def submit(self, seq: int, q: str) -> None:
+        self._req.put((seq, q))
+
+    def poll(self):
+        """非阻塞取出一个查询结果；没有则返回 None。"""
+        try:
+            return self._res.get_nowait()
+        except queue.Empty:
+            return None
+
+    def close(self) -> None:
+        self._req.put(None)
+        if self._thread.is_alive():
+            self._thread.join(timeout=0.8)
+
+    def _run(self) -> None:
+        searcher = Searcher(self.db_path)
+        try:
+            # 不阻塞等待快照构建：先让后台线程异步预热，期间查询走 SQL 兜底，快照就绪后自动切回内存路径
+            searcher.warm_async(cooldown=0.0)
+        except Exception:
+            logging.exception("搜索快照预热失败")
+        try:
+            while True:
+                item = self._req.get()
+                if item is None:
+                    break
+                seq, q = item
+                # 合并连续输入：队列里已有更新的查询时丢弃旧查询，只处理最新一条
+                while True:
+                    try:
+                        nxt = self._req.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nxt is None:
+                        return
+                    seq, q = nxt
+                try:
+                    rows = searcher.search(q)
+                except Exception:
+                    logging.exception("后台搜索失败")
+                    rows = []
+                self._res.put((seq, q, rows))
+        finally:
+            searcher.close()
+
+
 class Palette:
     """搜索面板：极简模式。空输入时只显示一个输入框，输入后才在下方显示结果列表。"""
     def __init__(self, app: "App"):
@@ -5591,12 +5772,19 @@ class Palette:
         self._s = s
         self.width = int(620 * s)
         self.visible = False
-        self.items: list[tuple[str, str, str]] = []
+        # 每条结果存 (kind, label, payload, icon)，便于后台结果回来时重新拼列表
+        self.items: list[tuple[str, str, str, str]] = []
+        self._local_items: list[tuple[str, str, str, str]] = []
+        self._file_items: list[tuple[str, str, str, str]] = []
         self._job = None
+        self._focus_job = None
+        self._seq = 0                       # 搜索请求序号，忽略过期结果
+        self._searching = False
         self._list_open = False
         self._last_q: str | None = None   # 上次刷新时的查询词，未变则不重复检索/重绘
         self._last_h = -1                  # 上次定位窗口时的可见行数
         self._apps_norm: list[tuple[str, str, str]] | None = None
+        self._apps_norm_at = 0.0
 
         self.win = tk.Toplevel(app.root)
         self.win.withdraw()
@@ -5631,8 +5819,10 @@ class Palette:
         e.bind("<Alt-Return>", lambda ev: self._on_return_kind(ev, "copy_file"))
         e.bind("<Escape>", lambda ev: self.hide())
         self.win.bind("<Escape>", lambda ev: self.hide())
+        self.win.bind("<FocusOut>", self._on_focus_out, add="+")
         self.listbox.bind("<Double-Button-1>", self._on_dblclick)
         self.listbox.bind("<ButtonRelease-1>", lambda ev: self.entry.focus_set())
+        self._search_worker = _PaletteSearchWorker(DB_PATH)
 
     # ---- 显隐 ----
     def show(self):
@@ -5641,10 +5831,11 @@ class Palette:
         self.entry.delete(0, "end")
         self._last_q = None
         self._last_h = -1
+        self._file_items = []
+        self._searching = False
         self.visible = True
-        self.app.searcher.warm_async()
         self.win.deiconify()
-        self.refresh()
+        self.refresh(force=True)
         self.win.lift()
         self.win.attributes("-topmost", True)
         self.win.focus_force()
@@ -5652,13 +5843,26 @@ class Palette:
 
     def hide(self):
         self.visible = False
-        if self._job is not None:
-            try:
-                self.win.after_cancel(self._job)
-            except Exception:
-                pass
-            self._job = None
-        self.win.withdraw()
+        for attr in ("_job", "_focus_job"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                try:
+                    self.win.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        try:
+            self.win.withdraw()
+        except tk.TclError:
+            pass
+
+    def close(self) -> None:
+        """关闭搜索面板后台线程（程序退出时调用）。"""
+        self.hide()
+        try:
+            self._search_worker.close()
+        except Exception:
+            logging.exception("关闭搜索后台线程失败")
 
     def toggle(self):
         if self.visible:
@@ -5666,13 +5870,52 @@ class Palette:
         else:
             self.show()
 
+    def _on_focus_out(self, e=None):
+        """焦点离开面板时延迟检查一次：点列表/切到子控件不隐藏，切到其他窗口才收起。"""
+        if not self.visible:
+            return
+        if self._focus_job is not None:
+            try:
+                self.win.after_cancel(self._focus_job)
+            except Exception:
+                pass
+        try:
+            self._focus_job = self.win.after(120, self._hide_if_focus_lost)
+        except tk.TclError:
+            self._focus_job = None
+
+    def _hide_if_focus_lost(self):
+        self._focus_job = None
+        if not self.visible:
+            return
+        try:
+            fw = self.win.focus_displayof()
+        except Exception:
+            fw = None
+        if fw is None:
+            self.hide()
+            return
+        try:
+            path = str(fw)
+        except Exception:
+            path = ""
+        win_path = str(self.win)
+        if not (path == win_path or path.startswith(win_path + ".")):
+            self.hide()
+
     def _place(self):
         self.win.update_idletasks()
         h = max(self.win.winfo_reqheight(), 1)
-        sw = self.app.root.winfo_screenwidth()
-        sh = self.app.root.winfo_screenheight()
-        x = (sw - self.width) // 2
-        y = int(sh * 0.18)
+        # 面板跟随鼠标所在显示器居中（工作区不含任务栏），而不是固定留在主屏
+        pt = wt.POINT()
+        if not user32.GetCursorPos(ctypes.byref(pt)):
+            pt.x = pt.y = 0
+        wl, wt_, wr, wb = monitor_work_area_at(pt.x, pt.y)
+        rw, rh = max(1, wr - wl), max(1, wb - wt_)
+        x = wl + max(0, (rw - self.width) // 2)
+        y = wt_ + int(rh * 0.18)
+        if y + h > wb:
+            y = max(wt_, wb - h)
         self.win.geometry(f"{self.width}x{h}+{x}+{y}")
         # 无边框窗口首次 deiconify 时必须立即刷新生效，否则位置会被重置到屏幕左上角
         self.win.update_idletasks()
@@ -5690,9 +5933,17 @@ class Palette:
         self._job = self.win.after(75, self.refresh)
 
     def _get_apps_norm(self) -> list[tuple[str, str, str]]:
-        """开始菜单应用列表（名称预先小写去空格，避免每次按键重复归一化）。"""
-        if self._apps_norm is None:
-            self._apps_norm = [(n, p, n.lower().replace(" ", "")) for n, p in start_menu_apps()]
+        """开始菜单应用列表（名称预先小写去空格），最多每 60 秒刷新一次以识别新装应用。"""
+        now = time.time()
+        if self._apps_norm is None or now - self._apps_norm_at >= 60.0:
+            try:
+                apps = start_menu_apps()
+            except Exception:
+                logging.exception("读取开始菜单应用失败")
+                apps = []
+            if apps or self._apps_norm is None:
+                self._apps_norm = [(n, p, n.lower().replace(" ", "")) for n, p in apps]
+            self._apps_norm_at = now
         return self._apps_norm
 
     def refresh(self, force: bool = False):
@@ -5701,50 +5952,76 @@ class Palette:
         if not force and q == self._last_q:
             return  # 查询词未变（如光标移动/窗口重定位）：不重查、不重建列表
         self._last_q = q
-        items: list[tuple[str, str, str]] = []
-        lines: list[str] = []
-
-        def add(kind, label, payload, icon):
-            items.append((kind, label, payload))
-            lines.append(f"  {icon} {label}")
+        self._seq += 1
+        seq = self._seq
+        self._local_items = []
+        self._file_items = []
+        self._searching = False
 
         if q:
             # 1) 计算器
             res = calc_lookup(q)
             if res is not None:
-                add("calc", f"= {res}", res, "∎")
+                self._local_items.append(("calc", f"= {res}", res, "∎"))
 
             # 2) 内置启动命令 + 开始菜单应用（模糊匹配，预归一化后直接做子序列扫描）
             ql = q.lower()
             qn = ql.replace(" ", "")
             for lname, keys, cmd in LAUNCHERS:
                 if ql in lname.lower() or any(fuzzy_match(ql, k) for k in keys.split()):
-                    add("launcher", lname, cmd, "▶")
+                    self._local_items.append(("launcher", lname, cmd, "▶"))
             if len(qn) >= 2:
                 app_hits = 0
                 for aname, lnk, norm in self._get_apps_norm():
                     if _subseq(qn, norm):
-                        add("app", aname, lnk, "▶")
+                        self._local_items.append(("app", aname, lnk, "▶"))
                         app_hits += 1
                         if app_hits >= 5:
                             break
 
-            # 3) 本地文件
-            for name, path, is_dir in self.app.searcher.search(q):
+            # 3) 本地文件交给后台线程查询，主线程立即显示本地结果/搜索中
+            self._searching = True
+            self._render(placeholder="搜索中…")
+            self._search_worker.submit(seq, q)
+            return
+        self._render()
+
+    def poll_results(self):
+        """由主循环定时调用：接收后台搜索线程的结果并刷新列表（过期结果直接丢弃）。"""
+        while True:
+            res = self._search_worker.poll()
+            if res is None:
+                break
+            seq, q, rows = res
+            if not self.visible or seq != self._seq:
+                continue
+            if q != self.entry.get().strip():
+                continue
+            files: list[tuple[str, str, str, str]] = []
+            for name, path, is_dir in rows:
                 icon = "📁" if is_dir else "📄"
                 parent = os.path.dirname(path)
-                add("dir" if is_dir else "file", f"{name}    {parent}", path, icon)
+                files.append(("dir" if is_dir else "file", f"{name}    {parent}", path, icon))
+            self._file_items = files
+            self._searching = False
+            self._render(preserve_selection=True)
 
-            if not items:
-                lines.append("  未找到匹配项")
+    def _render(self, placeholder: str | None = None, preserve_selection: bool = False):
+        items = list(self._local_items) + list(self._file_items)
+        lines = [f"  {icon} {label}" for _kind, label, _payload, icon in items]
+        if placeholder is not None and not items:
+            lines.append(f"  {placeholder}")
+        elif not items and self._last_q:
+            lines.append("  未找到匹配项")
 
         self.items = items
         lb = self.listbox
+        prev_sel = lb.curselection()
         lb.delete(0, "end")
         if lines:
             lb.insert("end", *lines)   # 一次性插入，免逐条 Tcl 调用
 
-        # 空输入：只留一个框；有结果才展开列表
+        # 空输入：只留一个框；有结果/提示才展开列表
         n = lb.size()
         if n > 0:
             lb.configure(height=max(1, min(9, n)))
@@ -5759,8 +6036,13 @@ class Palette:
             self._list_open = False
 
         if items:
-            lb.selection_set(0)
-            lb.activate(0)
+            sel = 0
+            if preserve_selection and prev_sel:
+                sel = min(prev_sel[0], len(items) - 1)
+            lb.selection_clear(0, "end")
+            lb.selection_set(sel)
+            lb.activate(sel)
+            lb.see(sel)
         # 只有可见结果行数变化（窗口高度会变）时才重新测量并定位窗口，
         # 避免每敲一个字都 update_idletasks 强制整窗重排重绘
         vis_rows = min(9, n) if n > 0 else 0
@@ -5815,7 +6097,7 @@ class Palette:
     def _activate(self, idx: int, mode: str):
         if idx < 0 or idx >= len(self.items):
             return
-        kind, label, payload = self.items[idx]
+        kind, label, payload, _icon = self.items[idx]
         px, py = self.win.winfo_x() + 30, self.win.winfo_y() + 80
         if kind == "calc":
             ok = copy_text_to_clipboard(payload)
@@ -5883,14 +6165,11 @@ class App:
         self._shot_job = None
         self._shot_esc_fid = None
         self.events: "queue.Queue[int]" = queue.Queue()
+        self._shutdown_done = False
 
-        self.searcher = Searcher(DB_PATH)
         self.indexer = Indexer(DB_PATH)
         self._seen_index_gen = self.indexer.generation
-        self._initial_index_warmed = False
         self.indexer.start()
-        # 启动即在后台把搜索内存快照热起来，首次双击 Ctrl 输入时直接走毫秒级内存路径
-        self.searcher.warm_async(cooldown=0.0)
         self.recent_paths: list[str] = self._load_recent()
 
         self.palette = Palette(self)
@@ -5971,21 +6250,20 @@ class App:
             self._hk_labels_synced = True
             if self.palette.visible:
                 self.palette.refresh(force=True)
-        # 索引完成（启动扫描或目录监听增量更新）后：首次启动扫描完成时热一次内存快照；
-        # 之后若搜索面板正开着且有输入，立即刷新结果，让新文件马上可见。
-        # 面板关闭时不在后台反复重建整份内存快照，避免频繁文件变化导致 CPU 抖动；
-        # 下次打开面板/查询时 Searcher 会自动按 data_version 失效并恢复快速路径。
+        # 索引完成（启动扫描或目录监听增量更新）后，若搜索面板正开着且有输入，
+        # 立即通知后台搜索线程重新查询，让新文件马上可见
         gen = self.indexer.generation
         if gen != self._seen_index_gen:
             self._seen_index_gen = gen
-            if not self._initial_index_warmed:
-                self._initial_index_warmed = True
-                self.searcher.warm_async(cooldown=0.5)
             if self.palette.visible and self.palette.entry.get().strip():
                 try:
                     self.palette.refresh(force=True)
                 except Exception:
                     logging.exception("索引更新后刷新搜索面板失败")
+        try:
+            self.palette.poll_results()
+        except Exception:
+            logging.exception("读取后台搜索结果失败")
         while True:
             try:
                 ev = self.events.get_nowait()
@@ -6076,15 +6354,51 @@ class App:
         px, py = self.root.winfo_pointerxy()
         toast(self, text, px + 12, py + 16)
 
+    def shutdown(self):
+        """有序关闭界面资源：取消待执行截图、关闭截图遮罩/搜索面板/贴图，并停止搜索线程。"""
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
+        job = getattr(self, "_shot_job", None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except tk.TclError:
+                pass
+            self._shot_job = None
+        try:
+            self._unbind_shot_esc()
+        except Exception:
+            logging.exception("释放截图快捷键失败")
+        ov = self.overlay
+        self.overlay = None
+        if ov is not None:
+            try:
+                ov._close()
+            except Exception:
+                logging.exception("关闭截图遮罩失败")
+        try:
+            self.palette.close()
+        except Exception:
+            logging.exception("关闭搜索面板失败")
+        for pin in list(self.pins):
+            try:
+                pin.close()
+            except Exception:
+                logging.exception("关闭贴图窗口失败")
+
     def run(self):
         try:
             self.root.mainloop()
         finally:
             try:
+                self.shutdown()
+            except Exception:
+                logging.exception("关闭界面资源失败")
+            try:
                 self.indexer.stop()
             except Exception:
                 pass
-            self.searcher.close()
             try:
                 self.tray.stop()
             except Exception:
@@ -6180,6 +6494,35 @@ def selftest() -> int:
         assert [x[0] for x in mixed] == ["beta_plan.md"], f"长词+短词内存查询异常：{mixed}"
         s.close()
         print(f"[4] 索引 / 搜索 / 增量更新 / 删除清理 OK：report -> {r1[0][1]}（含内存快照一致性）")
+
+    # 4c) 候选数量超过单次上限时，精确/前缀匹配仍须优先返回（不被模糊候选淹没）
+    with tempfile.TemporaryDirectory() as td_p:
+        proot = Path(td_p)
+        (proot / "common.txt").write_text("exact", encoding="utf-8")
+        (proot / "common_prefix.txt").write_text("prefix", encoding="utf-8")
+        pdb = proot / "prefix.db"
+        pidx = Indexer(pdb, roots=[str(proot)])
+        pidx._worker(False)
+        pconn = sqlite3.connect(pdb)
+        pconn.executemany(
+            "INSERT INTO files(parent,name,name_lower,is_dir,size,mtime) VALUES (?,?,?,?,?,?)",
+            [(str(proot), f"bulk_{i:04d}_common.txt", f"bulk_{i:04d}_common.txt", 0, 0, 0) for i in range(1200)],
+        )
+        pconn.commit()
+        plan = " ".join(str(r[3]) for r in pconn.execute(
+            "EXPLAIN QUERY PLAN SELECT id FROM files WHERE name_lower >= ? AND name_lower < ? ORDER BY length(name_lower) LIMIT 20",
+            ("common", "common\U0010ffff"),
+        ).fetchall())
+        assert "idx_files_name_lower" in plan, f"前缀查询未走索引：{plan}"
+        pconn.close()
+        ps = Searcher(pdb)
+        ps.warm_sync()
+        pm = [x[0] for x in ps._mem_search(ps._mem, "common", 20)]
+        pq = [x[0] for x in ps._sql_search(ps.conn, "common", 20)]
+        assert pm[:2] == ["common.txt", "common_prefix.txt"], f"内存路径精确/前缀未置顶：{pm[:5]}"
+        assert pq[:2] == ["common.txt", "common_prefix.txt"], f"SQL 路径精确/前缀未置顶：{pq[:5]}"
+        ps.close()
+        print("[4c] 超 800 候选时精确/前缀匹配优先 OK（索引范围查询生效）")
 
     # 4b) 目录监听：运行期间新增 / 删除文件无需重启即可搜索
     with tempfile.TemporaryDirectory() as td_w:

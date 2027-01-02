@@ -8,7 +8,7 @@
 ## 下载
 
 - 最新版本：<https://github.com/IAMLUXUE/SnapSeek/releases/latest>
-- 当前版本 **v1.3.0**：<https://github.com/IAMLUXUE/SnapSeek/releases/download/v1.3.0/SnapSeek.exe>
+- 当前版本 **v1.3.1**：<https://github.com/IAMLUXUE/SnapSeek/releases/download/v1.3.1/SnapSeek.exe>
 - SHA-256 校验值见 Release 附件 `SHA256SUMS.txt`
 - 版本记录见 [`CHANGELOG.md`](CHANGELOG.md)
 
@@ -45,7 +45,7 @@
 | 文件 | 说明 |
 | --- | --- |
 | `dist\SnapSeek.exe` | 打包好的单文件可执行程序（双击即运行，无需装 Python） |
-| `snapseek.py` | 主程序源码（单文件，约 6000 行） |
+| `snapseek.py` | 主程序源码（单文件，约 6200 行） |
 | `start_snapseek.bat` | 双击后台启动源码版（`pythonw`，不弹黑框） |
 | `snapseek.ico` | 程序图标 |
 | `SnapSeek.spec` | PyInstaller 打包配置 |
@@ -70,7 +70,7 @@ python snapseek.py            # 启动
 python snapseek.py --find     # 呼出搜索面板（已有实例时转为给实例发事件）
 python snapseek.py --shot     # 立即截图
 python snapseek.py --quit     # 退出正在运行的实例
-python snapseek.py --selftest # 组件自检（10 项）
+python snapseek.py --selftest # 组件自检（10 项 + 4b/4c 扩展项）
 ```
 
 ## 托盘图标与启动行为
@@ -83,7 +83,8 @@ python snapseek.py --selftest # 组件自检（10 项）
   - `开机自启动`（带勾选状态，点击即切换）
   - `退出 SnapSeek`
 - **开机自启动**：开启后写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `SnapSeek` 值（exe 版写 exe 路径，源码版写 `pythonw.exe snapseek.py`），无需管理员权限；若注册表里是旧位置路径，菜单显示为未勾选，再点一次会改写成当前程序路径。
-- 退出方式：托盘右键“退出 SnapSeek”或命令行 `--quit`，退出时同步移除托盘图标。
+- 退出方式：托盘右键“退出 SnapSeek”或命令行 `--quit`；退出时有序取消待执行截图并关闭截图遮罩、搜索面板与贴图窗口，再停止索引、托盘与搜索线程，并同步移除托盘图标。
+- 若开机自启时 Explorer 尚未就绪导致托盘图标添加失败，每 2 秒自动重试；Explorer 重启收到 `TaskbarCreated` 消息后也会自动重新添加图标。
 - Windows 11 默认会把新出现的托盘图标收在右下角 `^` 折叠区，可在系统设置里把它固定显示在任务栏。
 
 ## 热键总览
@@ -167,7 +168,7 @@ python snapseek.py --selftest # 组件自检（10 项）
 
 ## 搜索面板
 
-双击 **Ctrl** 呼出（极简模式：空输入时只有一个干净的搜索框，不显示命令列表、底栏提示和索引状态；输入后才在下方展开结果列表）。输入即搜，结果按类别依次列出：
+双击 **Ctrl** 呼出（极简模式：空输入时只有一个干净的搜索框，不显示命令列表、底栏提示和索引状态；输入后才在下方展开结果列表）。面板在鼠标所在显示器的工作区居中弹出；失焦 120 ms 后自动收起（点击面板内部列表不会收起），开始菜单应用列表每 60 秒刷新一次以识别新装应用。输入即搜，结果按类别依次列出：
 
 | 输入 | 结果 |
 | --- | --- |
@@ -195,12 +196,12 @@ python snapseek.py --selftest # 组件自检（10 项）
 - 范围：所有本地固定磁盘；跳过系统/缓存目录（`Windows`、`Program Files`、`ProgramData`、`AppData`、`$Recycle.Bin`、`node_modules`、`site-packages`、`venv`、`__pycache__` 等，以及 `.`、`$` 开头的目录）。
 - **符号链接 / 目录 junction 一律跳过**（`FILE_ATTRIBUTE_REPARSE_POINT`），避免重复索引或绕环。
 - 增量：每张表记录目录 `mtime_ns`（`dirs` 表），启动时后台只重扫 mtime 变了的目录；目录删改后清理孤立记录。
-- **运行中实时更新**：通过 Windows `ReadDirectoryChangesW` 监听所有本地固定磁盘的目录变化，新增 / 删除 / 重命名时只重扫变化的父目录（含新建或重命名目录的子树），不扫全盘；事件做 50 ms 防抖合并（连续大量变化最长合并 0.5 s），数据库更新后自动让搜索缓存与内存快照失效，并刷新已打开的搜索面板。监听缓冲区溢出或打开失败时才触发低频兜底增量扫描。
+- **运行中实时更新**：通过 Windows `ReadDirectoryChangesW` 监听所有本地固定磁盘的目录变化，新增 / 删除 / 重命名时只重扫变化的父目录（含新建或重命名目录的子树），不扫全盘；事件做 50 ms 防抖合并（连续大量变化最长合并 0.5 s），数据库更新后自动让搜索缓存与内存快照失效，并刷新已打开的搜索面板。监听缓冲区溢出或打开失败时才触发低频兜底增量扫描；若此时索引线程正忙，兜底校准保留待重试标记，待线程空闲后继续执行。
 - 结构版本：`PRAGMA user_version`（当前为 2），检测到旧结构自动删表重建并 `VACUUM` 回收空间。
-- 表：`files(parent, name, name_lower, is_dir, size, mtime)`，`path` 不单独存，查询时由 `parent + name` 拼接。
+- 表：`files(parent, name, name_lower, is_dir, size, mtime)`，`path` 不单独存，查询时由 `parent + name` 拼接；`name_lower` 建索引 `idx_files_name_lower`，供精确/前缀范围查询使用。
 - **双路径查询**：
-  - 内存快照快速路径：后台流式预载紧凑快照（UTF-8 小写名称整块 `bytearray` + `uint32` 偏移/行号数组 + 65536 桶 trigram 倒排），单关键词与多关键词都走「最短候选桶 + `bytes.find` 精确校验」，命中行号后一次性回表取名称/父目录并拼路径；长词 + 1–2 字节短词（如 `main py`）也由长词 trigram 出候选、短词在内存中一并校验，不再退回 SQLite；
-  - SQLite 兜底路径：快照未就绪或所有关键词都短于 3 字节时用 `instr()` 两阶段查询（内层截取最多 800 个候选，外层按精确/前缀/长度排序取前 60），并启用 `mmap_size` / 页缓存 / 内存临时表；
+  - 内存快照快速路径：后台流式预载紧凑快照（UTF-8 小写名称整块 `bytearray` + `uint32` 偏移/行号数组 + 65536 桶 trigram 倒排），单关键词与多关键词都走「最短候选桶 + `bytes.find` 精确校验」，命中行号后一次性回表取名称/父目录并拼路径；长词 + 1–2 字节短词（如 `main py`）也由长词 trigram 出候选、短词在内存中一并校验，不再退回 SQLite；单关键词先用 `name_lower` 索引补齐精确/前缀匹配并置顶，避免常见短词的精确项被候选上限截断；
+  - SQLite 兜底路径：快照未就绪或所有关键词都短于 3 字节时使用 `instr()` 两阶段查询；单关键词先经 `idx_files_name_lower` 索引范围查询取精确/前缀结果，再用内层最多 `800 + 已得前缀数` 个候选补充子串匹配，外层按精确/前缀/长度排序取前 60，保证候选超过 800 条时精确/前缀项不被淹没；
   - 结果带 32 条 LRU 缓存，通过 `PRAGMA data_version` 感知索引提交，数据变更时缓存与快照自动作废；面板关闭时不在后台反复重建整份快照，下次打开面板或查询时再恢复快速路径。
 - **索引器减负**：增量扫描一次性读取目录 `mtime` 字典，避免 5 万多次逐目录 SQL 查询；批量提交（约每 0.2 s 落盘一次）、行数增量维护、子目录 mtime 复用 `scandir` 缓存信息、未变目录只下钻不对文件逐个 stat。
 
@@ -239,21 +240,22 @@ python snapseek.py --selftest # 组件自检（10 项）
 | 框选层 | 抓整屏快照 → PPM 一次加载压暗图与亮色原图（Tk 8.6 原生 P6，免 PNG 压缩）；悬停高亮、放大镜、标注工具条是叠在上面的置顶小窗；不对主窗调用 `grab_set()`，避免子窗口收不到鼠标事件；松手时直接从快照裁剪，不二次抓屏 |
 | 贴图窗 | `Toplevel` + `overrideredirect` + `-topmost`（`-alpha 0.01` 仅作输入层），无边距无描边；滚轮缩放为整数格 `1.12^steps` 目标倍率 + 指数趋近平滑动画（`after` 定时器按真实帧间隔计算步长），持久化源 DIB 复用避免每帧重建位图；可见画面由独立分层窗口 `UpdateLayeredWindow` 原子提交，中间帧超 140 万像素走两段缩放，收敛帧全质量直绘；`WM_NCHITTEST` 返回 `HTTRANSPARENT` 让命中穿透给输入层 |
 | 提示条 | 先 `withdraw()` → `update_idletasks` 量尺寸 → `geometry` 定位 → `deiconify()` |
-| 搜索面板 | 普通置顶 `Toplevel`，`Entry` + `Listbox`，键入后 75 ms 防抖查询；计算器/启动器/应用模糊匹配/本地文件都在 `Palette.refresh` 内按序生成；查询词未变不重查，列表一次性批量插入，仅结果行数变化时才重新定位窗口 |
-| 托盘图标 | 独立线程创建隐藏窗口 `SnapSeekTrayWnd` + `Shell_NotifyIconW`；左键/右键分流，菜单项与左键动作经 `queue` 投回 Tk 主循环；图标由 `_write_tray_ico` 运行时生成 32×32 ICO 后用 `LoadImageW` 载入，退出 `NIM_DELETE` 删除 |
+| 搜索面板 | 普通置顶 `Toplevel`，`Entry` + `Listbox`，键入后 75 ms 防抖把查询提交给后台线程 `_PaletteSearchWorker`（独占 `Searcher` 与只读 SQLite 连接，合并连续输入只查最新词，查询与快照预热不阻塞界面）；主循环轮询结果并丢弃过期序号，计算器/启动器/应用模糊匹配即时展示，本地文件结果回来后按序合并；失焦 120 ms 自动收起，按鼠标所在显示器工作区定位 |
+| 托盘图标 | 独立线程创建隐藏窗口 `SnapSeekTrayWnd` + `Shell_NotifyIconW`；左键/右键分流，菜单项与左键动作经 `queue` 投回 Tk 主循环；图标由 `_write_tray_ico` 运行时生成 32×32 ICO 后用 `LoadImageW` 载入，退出 `NIM_DELETE` 删除；添加失败时以 2 秒定时器重试，响应 `TaskbarCreated` 自动重建图标 |
 | 开机自启动 | 读写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `SnapSeek` 值（`winreg`），菜单按勾选状态实时切换 |
 
 ---
 
 ## 已验证内容
 
-`--selftest` 10 项组件自检全部通过（含 4b 目录监听免重启增量更新）：
+`--selftest` 10 项组件自检全部通过（含 4b/4c 扩展项：目录监听免重启增量更新、超 800 候选时精确/前缀优先）：
 
 1. PNG 编码 / Tk 解码；
 2. GDI 抓屏与虚拟屏幕信息；
 3. 裁剪 / PPM / GDI 平滑缩放；
 4. 索引 / 搜索 / 增量更新 / 删除清理（含内存快照与 SQLite 路径结果一致性）；
 4b. 目录监听免重启增量更新（新增 / 删除文件即时生效）；
+4c. 候选超过 800 条时精确/前缀匹配优先（验证 `idx_files_name_lower` 索引范围查询生效）；
 5. 符号链接 / junction 重解析点跳过；
 6. 图像水平翻转 / 垂直翻转 / 顺时针旋转 90°；
 7. 标注光栅化（矩形/椭圆/直线/箭头/画笔/荧光笔/马赛克/文字/橡皮擦命中）；
