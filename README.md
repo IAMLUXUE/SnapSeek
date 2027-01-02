@@ -7,8 +7,8 @@
 
 ## 下载
 
-- 最新版本 **v2.0.0**（完整录屏版：系统声音/麦克风 + 可拖动控制条 + 分段录制 + 摄像头画中画 + 自定义热键 + 搜索右键打开文件夹）：<https://github.com/IAMLUXUE/SnapSeek/releases/download/v2.0.0/SnapSeek.exe>
-- 全部版本：<https://github.com/IAMLUXUE/SnapSeek/releases/latest>
+- 最新版本 **v2.0.0**（完整录屏版：系统声音/麦克风 + 可拖动控制条 + 分段录制 + 摄像头画中画 + 自定义热键 + 搜索右键打开文件夹）：<https://github.com/Lu-Xuetao/SnapSeek/releases/download/v2.0.0/SnapSeek.exe>
+- 全部版本：<https://github.com/Lu-Xuetao/SnapSeek/releases/latest>
 - SHA-256 校验值见 Release 附件 `SHA256SUMS.txt`
 - 版本记录见 [`CHANGELOG.md`](CHANGELOG.md)
 
@@ -382,4 +382,4 @@ python -m PyInstaller --noconfirm --clean SnapSeek.spec
 
 ## 许可证
 
-本项目采用 [MIT License](LICENSE) 开源，Copyright (c) 2026 LXT (IAMLUXUE)。
+本项目采用 [MIT License](LICENSE) 开源，Copyright (c) 2026 Lu Xuetao (Lu-Xuetao)。
