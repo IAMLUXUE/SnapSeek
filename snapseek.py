@@ -7768,7 +7768,12 @@ class Palette:
                 menu.grab_release()
             except tk.TclError:
                 pass
-            menu.destroy()
+            # Windows 下 tk_popup 返回后菜单命令仍会在事件队列中派发，
+            # 立即 destroy 会导致点击菜单项无反应；延迟销毁，留给命令执行时间。
+            try:
+                menu.after(150, menu.destroy)
+            except tk.TclError:
+                pass
         return "break"
 
     def _reveal_path(self, path: str, is_dir: bool):
