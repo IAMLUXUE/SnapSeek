@@ -382,4 +382,4 @@ python -m PyInstaller --noconfirm --clean SnapSeek.spec
 
 ## 许可证
 
-本项目采用 [MIT License](LICENSE) 开源，Copyright (c) 2026 Xuetao Lu (Xuetao-Lu)。
+本项目采用 [MIT License](LICENSE) 开源，Copyright (c) 2026 Xuetao Lu。
