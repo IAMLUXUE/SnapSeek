@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-SnapSeek —— 截图贴图 + 文件速查 二合一桌面小工具（Windows / 单文件 / 纯标准库）
+SnapSeek —— 截图贴图 + 文件速查 + 录屏 桌面小工具（Windows / 单文件 / 纯标准库）
 
 功能
   · 全局热键截图（首选 F1）：框选区域 -> 自动复制到剪贴板 + 生成置顶贴图窗口
+  · 录屏（首选 F2）：拖动框选区域或按 Enter 全屏 -> 3 秒倒计时 -> H.264 MP4 录制，
+        支持暂停/继续/停止，保存到 用户目录\Videos\SnapSeek（第一版无系统声音）
   · 截图层（Snipaste 风格）：
         - 悬停自动识别鼠标下顶层窗口并高亮，单击选中整窗，也可拖动任意框选
         - 放大镜 + 取色器：实时显示光标处像素网格、HEX/RGB，按 C 复制色值
@@ -39,6 +41,7 @@ SnapSeek —— 截图贴图 + 文件速查 二合一桌面小工具（Windows /
   python snapseek.py            启动（后台常驻，无窗口）
   python snapseek.py --find     呼出搜索面板
   python snapseek.py --shot     立即截图
+  python snapseek.py --record   开始/停止录屏
   python snapseek.py --quit     退出正在运行的实例
   python snapseek.py --selftest 运行组件自检
 """
@@ -79,11 +82,13 @@ APP_NAME = "SnapSeek"
 # HK_FIND_ID 留空：搜索面板只由“双击 Ctrl”低级键盘钩子呼出，不占用全局组合键
 HK_SHOT_ID = 1
 HK_FIND_ID = 2
+HK_REC_ID = 3
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
 MOD_NOREPEAT = 0x4000
 VK_F1 = 0x70
+VK_F2 = 0x71
 HOTKEY_PREFS = [
     (HK_SHOT_ID, [
         (MOD_NOREPEAT, VK_F1),
@@ -93,20 +98,42 @@ HOTKEY_PREFS = [
         (MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, ord("X")),
     ]),
     (HK_FIND_ID, []),
+    (HK_REC_ID, [
+        (MOD_NOREPEAT, VK_F2),
+        (MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, ord("R")),
+        (MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, ord("R")),
+    ]),
 ]
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / APP_NAME
 DB_PATH = DATA_DIR / "index.db"
 LOG_PATH = DATA_DIR / "snapseek.log"
+SETTINGS_PATH = DATA_DIR / "settings.json"
 SHOT_DIR = Path.home() / "Pictures" / APP_NAME
+REC_DIR = Path.home() / "Videos" / APP_NAME
+
+# 用户设置默认值（可被 settings.json 覆盖）
+DEFAULT_SETTINGS = {
+    "hotkey_shot": "F1",
+    "hotkey_rec": "F2",
+    "audio_system": True,
+    "audio_mic": True,
+    "camera_pip": True,
+}
+HK_SETTINGS_ID = 4
 
 # 跨进程事件 / 单实例互斥体名称
-EV_SHOW, EV_SHOT, EV_QUIT = (
+EV_SHOW, EV_SHOT, EV_REC, EV_QUIT, EV_SETTINGS = (
     "Local\\SnapSeek_Show",
     "Local\\SnapSeek_Shot",
+    "Local\\SnapSeek_Rec",
     "Local\\SnapSeek_Quit",
+    "Local\\SnapSeek_Settings",
 )
-EVENT_IDS = [(EV_SHOW, 101), (EV_SHOT, 102), (EV_QUIT, 103)]
+EVENT_IDS = [
+    (EV_SHOW, 101), (EV_SHOT, 102), (EV_REC, 104),
+    (EV_QUIT, 103), (EV_SETTINGS, 105),
+]
 MUTEX_NAME = "Local\\SnapSeek_Single"
 ERROR_ALREADY_EXISTS = 183
 
@@ -230,6 +257,9 @@ user32.ValidateRect.argtypes = [c_void, c_void]
 user32.ValidateRect.restype = wt.BOOL
 user32.GetClientRect.argtypes = [c_void, ctypes.POINTER(wt.RECT)]
 user32.GetClientRect.restype = wt.BOOL
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+user32.SetWindowDisplayAffinity.argtypes = [c_void, wt.DWORD]
+user32.SetWindowDisplayAffinity.restype = wt.BOOL
 
 
 class PAINTSTRUCT(ctypes.Structure):
@@ -378,6 +408,8 @@ user32.IsIconic.argtypes = [c_void]
 user32.IsIconic.restype = wt.BOOL
 user32.GetWindowLongW.argtypes = [c_void, c_int]
 user32.GetWindowLongW.restype = ctypes.c_long
+user32.SetWindowLongW.argtypes = [c_void, c_int, ctypes.c_long]
+user32.SetWindowLongW.restype = ctypes.c_long
 user32.GetWindowRect.argtypes = [c_void, ctypes.POINTER(wt.RECT)]
 user32.GetWindowRect.restype = wt.BOOL
 user32.GetWindowThreadProcessId.argtypes = [c_void, ctypes.POINTER(wt.DWORD)]
@@ -437,6 +469,16 @@ class GUID(ctypes.Structure):
         ("Data1", wt.DWORD), ("Data2", wt.WORD), ("Data3", wt.WORD),
         ("Data4", ctypes.c_ubyte * 8),
     ]
+
+    def __init__(self, s: str | None = None):
+        super().__init__()
+        if s:
+            a, b, c, d, e = s.split("-")
+            self.Data1 = int(a, 16)
+            self.Data2 = int(b, 16)
+            self.Data3 = int(c, 16)
+            for i, v in enumerate(bytes.fromhex(d + e)):
+                self.Data4[i] = v
 
 
 class NOTIFYICONDATAW(ctypes.Structure):
@@ -605,6 +647,9 @@ user32.GetForegroundWindow.restype = c_void
 user32.GetWindowThreadProcessId.argtypes = [c_void, ctypes.POINTER(wt.DWORD)]
 user32.GetWindowThreadProcessId.restype = wt.DWORD
 user32.PostMessageW.argtypes = [c_void, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.PostThreadMessageW.argtypes = [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.PostThreadMessageW.restype = wt.BOOL
+WM_QUIT = 0x0012
 user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
 user32.GetCursorPos.restype = wt.BOOL
 user32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
@@ -793,6 +838,1493 @@ def grab_rgb(x: int, y: int, w: int, h: int) -> bytes:
     rgb[1::3] = buf[1::4]
     rgb[2::3] = buf[0::4]
     return bytes(rgb)
+
+
+# ==========================================================================
+# 录屏：GDI 抓屏 + Media Foundation H.264/MP4 编码（纯标准库 ctypes）
+# ==========================================================================
+ole32 = ctypes.WinDLL("ole32")
+mfplat = ctypes.WinDLL("mfplat")
+mfreadwrite = ctypes.WinDLL("mfreadwrite")
+
+MF_VERSION = 0x00020070
+MFSTARTUP_FULL = 0
+MFVideoFormat_H264 = GUID("34363248-0000-0010-8000-00AA00389B71")
+MFVideoFormat_RGB32 = GUID("00000016-0000-0010-8000-00AA00389B71")
+MFMediaType_Video = GUID("73646976-0000-0010-8000-00AA00389B71")
+MF_MT_MAJOR_TYPE = GUID("48eba18e-f8c9-4687-bf11-0a74c9f96a8f")
+MF_MT_SUBTYPE = GUID("f7e34c9a-42e8-4714-b74b-cb29d72c35e5")
+MF_MT_AVG_BITRATE = GUID("20332624-fb0d-4d9e-bd0d-cbf6786c102e")
+MF_MT_INTERLACE_MODE = GUID("e2724bb8-e676-4806-b4b2-a8d6efb44ccd")
+MF_MT_FRAME_SIZE = GUID("1652c33d-d6b2-4012-b834-72030849a37d")
+MF_MT_FRAME_RATE = GUID("c459a2e8-3d2c-4e44-b132-fee5156c7bb0")
+MF_MT_PIXEL_ASPECT_RATIO = GUID("c6376a1e-8d0a-4027-be45-6d9a0ad39bb6")
+MF_MT_DEFAULT_STRIDE = GUID("644b4e48-1e02-4516-b0eb-c01ca9d49ac6")
+MF_MT_MPEG2_PROFILE = GUID("ad76a80b-2d5c-4d0b-b375-64e520137036")
+
+# ---- 音频 / 摄像头相关 GUID 与常量 ----
+MFMediaType_Audio = GUID("73647561-0000-0010-8000-00AA00389B71")
+MFAudioFormat_PCM = GUID("00000001-0000-0010-8000-00AA00389B71")
+MFAudioFormat_AAC = GUID("00001610-0000-0010-8000-00AA00389B71")
+MF_MT_AUDIO_BITS_PER_SAMPLE = GUID("f2deb57f-40fa-4764-aa33-ed4f2d1ff669")
+MF_MT_AUDIO_SAMPLES_PER_SECOND = GUID("5faeeae7-0290-4c31-9e8a-c534f68d9dba")
+MF_MT_AUDIO_NUM_CHANNELS = GUID("37e48bf5-645e-4c5b-89de-ada9e29b696a")
+MF_MT_AUDIO_AVG_BYTES_PER_SECOND = GUID("1aab75c8-cfef-451c-ab95-ac034b8e1731")
+MF_MT_AUDIO_BLOCK_ALIGNMENT = GUID("322de230-9eeb-43bd-ab7a-ff412251541d")
+CLSID_MMDeviceEnumerator = GUID("BCDE0395-E52F-467C-8E3D-C4579291692E")
+IID_IMMDeviceEnumerator = GUID("A95664D2-9614-4F35-A746-DE8DB63617E6")
+IID_IAudioClient = GUID("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2")
+IID_IAudioCaptureClient = GUID("C8ADBD64-E71E-48a0-A4DE-185C395CD317")
+AUDCLNT_SHAREMODE_SHARED = 0
+AUDCLNT_STREAMFLAGS_LOOPBACK = 0x00020000
+AUDCLNT_BUFFERFLAGS_SILENT = 0x2
+CLSCTX_ALL = 23
+AUDIO_TARGET_SR = 48000
+MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE = GUID("c60ac5fe-252a-478f-a0ef-bc8fa5f7cad3")
+MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID = GUID("8ac3587a-4ae7-42d8-99e0-0a6013eef90f")
+IID_IMFMediaSource = GUID("279a808d-aec7-40c8-9c6b-a6b492c78a66")
+MF_SOURCE_READER_FIRST_VIDEO_STREAM = 0xFFFFFFFC
+HRESULT = ctypes.c_long
+
+mf = ctypes.WinDLL("mf")
+ole32.CoCreateInstance.argtypes = [
+    ctypes.POINTER(GUID), ctypes.c_void_p, wt.DWORD,
+    ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p),
+]
+ole32.CoCreateInstance.restype = HRESULT
+ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+mfplat.MFCreateAttributes.argtypes = [ctypes.POINTER(ctypes.c_void_p), wt.UINT]
+mfplat.MFCreateAttributes.restype = HRESULT
+mf.MFEnumDeviceSources.argtypes = [
+    ctypes.c_void_p, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)), ctypes.POINTER(wt.UINT),
+]
+mf.MFEnumDeviceSources.restype = HRESULT
+mfreadwrite.MFCreateSourceReaderFromMediaSource.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+]
+mfreadwrite.MFCreateSourceReaderFromMediaSource.restype = HRESULT
+
+
+class WAVEFORMATEX(ctypes.Structure):
+    _fields_ = [
+        ("wFormatTag", wt.WORD), ("nChannels", wt.WORD), ("nSamplesPerSec", wt.DWORD),
+        ("nAvgBytesPerSec", wt.DWORD), ("nBlockAlign", wt.WORD), ("wBitsPerSample", wt.WORD),
+        ("cbSize", wt.WORD),
+    ]
+
+ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wt.DWORD]
+ole32.CoInitializeEx.restype = ctypes.c_long
+ole32.CoUninitialize.argtypes = []
+mfplat.MFStartup.argtypes = [wt.ULONG, wt.DWORD]
+mfplat.MFStartup.restype = ctypes.c_long
+mfplat.MFShutdown.argtypes = []
+mfplat.MFShutdown.restype = ctypes.c_long
+mfplat.MFCreateMediaType.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+mfplat.MFCreateMediaType.restype = ctypes.c_long
+mfplat.MFCreateSample.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+mfplat.MFCreateSample.restype = ctypes.c_long
+mfplat.MFCreateMemoryBuffer.argtypes = [wt.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+mfplat.MFCreateMemoryBuffer.restype = ctypes.c_long
+mfreadwrite.MFCreateSinkWriterFromURL.argtypes = [
+    wt.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+]
+mfreadwrite.MFCreateSinkWriterFromURL.restype = ctypes.c_long
+
+
+def _hr_check(hr, what: str):
+    if hr < 0:
+        raise OSError(f"{what} failed: 0x{hr & 0xFFFFFFFF:08X}")
+    return hr
+
+
+def _com_vcall(obj, index: int, restype, argtypes, *args):
+    vtbl = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    fn = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[index])
+    return fn(obj, *args)
+
+
+def _com_release(obj):
+    if obj:
+        try:
+            _com_vcall(obj, 2, wt.ULONG, [])
+        except Exception:
+            pass
+
+
+def _attr_set_u32(obj, guid, val):
+    _hr_check(_com_vcall(obj, 21, ctypes.c_long, [ctypes.POINTER(GUID), wt.UINT],
+                         ctypes.byref(guid), val), "SetUINT32")
+
+
+def _attr_set_u64(obj, guid, val):
+    _hr_check(_com_vcall(obj, 22, ctypes.c_long, [ctypes.POINTER(GUID), ctypes.c_uint64],
+                         ctypes.byref(guid), val), "SetUINT64")
+
+
+def _attr_set_guid(obj, guid, val):
+    _hr_check(_com_vcall(obj, 24, ctypes.c_long, [ctypes.POINTER(GUID), ctypes.POINTER(GUID)],
+                         ctypes.byref(guid), ctypes.byref(val)), "SetGUID")
+
+
+def _attr_get_u32(obj, guid) -> int:
+    val = wt.UINT()
+    _hr_check(_com_vcall(obj, 7, ctypes.c_long, [ctypes.POINTER(GUID), ctypes.POINTER(wt.UINT)],
+                         ctypes.byref(guid), ctypes.byref(val)), "GetUINT32")
+    return int(val.value)
+
+
+def _attr_get_u64(obj, guid) -> int:
+    val = ctypes.c_uint64()
+    _hr_check(_com_vcall(obj, 8, ctypes.c_long, [ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_uint64)],
+                         ctypes.byref(guid), ctypes.byref(val)), "GetUINT64")
+    return int(val.value)
+
+
+def _clamp_s16(v: float) -> int:
+    iv = int(round(v))
+    if iv > 32767:
+        return 32767
+    if iv < -32768:
+        return -32768
+    return iv
+
+
+class _PcmConverter:
+    """把 WASAPI 混音格式（float32 / PCM16 / PCM32 / PCM24，任意声道与采样率）转换为
+    48 kHz、双声道、16 bit PCM，带流式线性重采样（跨包保留连续相位）。"""
+
+    def __init__(self, channels: int, rate: int, bits: int, is_float: bool, block_align: int):
+        self.channels = max(1, int(channels))
+        self.rate = max(8000, int(rate))
+        self.bits = int(bits)
+        self.is_float = bool(is_float)
+        self.block_align = max(1, int(block_align))
+        self.step = self.rate / float(AUDIO_TARGET_SR)
+        self._prev: tuple[int, int] | None = None
+        self._total_in = 0
+        self._out_index = 0
+
+    def reset(self):
+        self._prev = None
+        self._total_in = 0
+        self._out_index = 0
+
+    def _to_stereo_s16(self, raw: bytes, frames: int) -> array.array:
+        out = array.array("h")
+        ch = self.channels
+        if frames <= 0:
+            return out
+        if self.is_float and self.bits == 32:
+            vals = array.array("f")
+            vals.frombytes(raw[:frames * ch * 4])
+            if ch == 1:
+                for v in vals:
+                    s = _clamp_s16(v * 32767.0)
+                    out.append(s)
+                    out.append(s)
+            elif ch == 2:
+                n = min(len(vals), frames * 2)
+                for i in range(0, n - 1, 2):
+                    out.append(_clamp_s16(vals[i] * 32767.0))
+                    out.append(_clamp_s16(vals[i + 1] * 32767.0))
+            else:
+                for f in range(frames):
+                    base = f * ch
+                    if base + 1 < len(vals):
+                        out.append(_clamp_s16(vals[base] * 32767.0))
+                        out.append(_clamp_s16(vals[base + 1] * 32767.0))
+        elif self.bits == 16:
+            vals = array.array("h")
+            vals.frombytes(raw[:frames * ch * 2])
+            if ch == 1:
+                for v in vals:
+                    out.append(v)
+                    out.append(v)
+            elif ch == 2:
+                out.extend(vals[:frames * 2])
+            else:
+                for f in range(frames):
+                    base = f * ch
+                    out.append(vals[base] if base < len(vals) else 0)
+                    out.append(vals[base + 1] if base + 1 < len(vals) else 0)
+        elif self.bits == 32:
+            vals = array.array("i")
+            vals.frombytes(raw[:frames * ch * 4])
+            if ch == 1:
+                for v in vals:
+                    s = _clamp_s16(v / 65536.0)
+                    out.append(s)
+                    out.append(s)
+            else:
+                for f in range(frames):
+                    base = f * ch
+                    for c in range(min(2, ch)):
+                        idx = base + c
+                        out.append(_clamp_s16(vals[idx] / 65536.0) if idx < len(vals) else 0)
+                    if ch == 1:
+                        pass
+        elif self.bits == 24:
+            stride = ch * 3
+            for f in range(frames):
+                base = f * stride
+                pair = []
+                for c in range(min(2, ch)):
+                    off = base + c * 3
+                    if off + 2 < len(raw):
+                        b0, b1, b2 = raw[off], raw[off + 1], raw[off + 2]
+                        v = b0 | (b1 << 8) | (b2 << 16)
+                        if v & 0x800000:
+                            v -= 0x1000000
+                        pair.append(_clamp_s16(v / 256.0))
+                    else:
+                        pair.append(0)
+                if ch == 1:
+                    out.append(pair[0]); out.append(pair[0])
+                else:
+                    out.append(pair[0]); out.append(pair[1])
+        else:
+            # 未知格式：输出静音，避免异常中断录屏
+            out.extend([0] * (frames * 2))
+        if ch >= 2 and len(out) > frames * 2:
+            del out[frames * 2:]
+        elif len(out) < frames * 2:
+            out.extend([0] * (frames * 2 - len(out)))
+        return out
+
+    def feed(self, raw: bytes, frames: int) -> bytes:
+        if frames <= 0:
+            return b""
+        st = self._to_stereo_s16(raw, frames)
+        if self.step == 1.0 and self._prev is None:
+            # 常见 48k 路径：直接输出
+            self._total_in += frames
+            self._out_index += frames
+            self._prev = (st[-2], st[-1]) if len(st) >= 2 else None
+            return st.tobytes()
+        start = self._total_in
+        if self._prev is None:
+            combined = st
+            base = start
+        else:
+            combined = array.array("h", [self._prev[0], self._prev[1]])
+            combined.extend(st)
+            base = start - 1
+        n = len(combined) // 2
+        out = array.array("h")
+        step = self.step
+        while True:
+            t = self._out_index * step
+            rel = t - base
+            if rel > n - 1 + 1e-9:
+                break
+            if rel < 0:
+                self._out_index += 1
+                continue
+            i = int(rel)
+            frac = rel - i
+            if i >= n:
+                i = n - 1
+                frac = 0.0
+            if frac > 1e-6 and i + 1 < n:
+                l0, r0 = combined[2 * i], combined[2 * i + 1]
+                l1, r1 = combined[2 * (i + 1)], combined[2 * (i + 1) + 1]
+                l = _clamp_s16(l0 + (l1 - l0) * frac)
+                r = _clamp_s16(r0 + (r1 - r0) * frac)
+            else:
+                l, r = combined[2 * i], combined[2 * i + 1]
+            out.append(l)
+            out.append(r)
+            self._out_index += 1
+        self._prev = (st[-2], st[-1]) if len(st) >= 2 else self._prev
+        self._total_in = start + frames
+        return out.tobytes()
+
+
+class _WasapiCapture:
+    """WASAPI 共享模式采集：loopback=True 采集系统声音（默认播放设备），False 采集麦克风。"""
+
+    def __init__(self, loopback: bool):
+        self.loopback = loopback
+        self.enumerator = None
+        self.device = None
+        self.client = None
+        self.capture = None
+        self._fmt_ptr = None
+        self.conv: _PcmConverter | None = None
+        self.ok = False
+        self.desc = "系统声音" if loopback else "麦克风"
+        # 共享模式采集在静音/无音频流时可能收不到包，按墙钟时间补静音以保持音画同步
+        self._last_wall: float | None = None
+        self._carry = 0.0
+
+    def open(self):
+        en = ctypes.c_void_p()
+        dev = ctypes.c_void_p()
+        ac = ctypes.c_void_p()
+        cc = ctypes.c_void_p()
+        fmt_ptr = ctypes.c_void_p()
+        self._fmt_ptr = fmt_ptr
+        try:
+            hr = ole32.CoCreateInstance(
+                ctypes.byref(CLSID_MMDeviceEnumerator), None, CLSCTX_ALL,
+                ctypes.byref(IID_IMMDeviceEnumerator), ctypes.byref(en))
+            _hr_check(hr, f"{self.desc}: CoCreateInstance(MMDeviceEnumerator)")
+            self.enumerator = en
+            hr = _com_vcall(
+                en, 4, HRESULT, [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)],
+                0 if self.loopback else 1, 0, ctypes.byref(dev))
+            if hr < 0:
+                raise OSError(f"GetDefaultAudioEndpoint 0x{hr & 0xFFFFFFFF:08X}")
+            self.device = dev
+            hr = _com_vcall(
+                dev, 3, HRESULT,
+                [ctypes.POINTER(GUID), wt.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
+                ctypes.byref(IID_IAudioClient), CLSCTX_ALL, None, ctypes.byref(ac))
+            _hr_check(hr, f"{self.desc}: Activate(AudioClient)")
+            self.client = ac
+            hr = _com_vcall(ac, 8, HRESULT, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(fmt_ptr))
+            _hr_check(hr, f"{self.desc}: GetMixFormat")
+            wfx = ctypes.cast(fmt_ptr, ctypes.POINTER(WAVEFORMATEX)).contents
+            tag = int(wfx.wFormatTag)
+            is_float = tag == 3
+            bits = int(wfx.wBitsPerSample)
+            if tag == 0xFFFE and wfx.cbSize >= 22:
+                raw40 = ctypes.string_at(fmt_ptr, 40)
+                sub = GUID()
+                ctypes.memmove(ctypes.byref(sub), raw40[24:40], 16)
+                if sub.Data1 == 3:
+                    is_float = True
+                elif sub.Data1 == 1:
+                    is_float = False
+            self.conv = _PcmConverter(wfx.nChannels, wfx.nSamplesPerSec, bits, is_float, wfx.nBlockAlign)
+            flags = AUDCLNT_STREAMFLAGS_LOOPBACK if self.loopback else 0
+            hr = _com_vcall(
+                ac, 3, HRESULT,
+                [ctypes.c_int, wt.DWORD, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p],
+                AUDCLNT_SHAREMODE_SHARED, flags, 10_000_000, 0, fmt_ptr, None)
+            if hr < 0:
+                raise OSError(f"IAudioClient.Initialize 0x{hr & 0xFFFFFFFF:08X}")
+            hr = _com_vcall(
+                ac, 14, HRESULT,
+                [ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)],
+                ctypes.byref(IID_IAudioCaptureClient), ctypes.byref(cc))
+            _hr_check(hr, f"{self.desc}: GetService(CaptureClient)")
+            self.capture = cc
+            hr = _com_vcall(ac, 10, HRESULT, [])
+            _hr_check(hr, f"{self.desc}: Start")
+            self._last_wall = time.perf_counter()
+            self._carry = 0.0
+            self.ok = True
+            return self
+        except Exception:
+            self.close()
+            raise
+
+    def read_pcm(self) -> bytes:
+        if not self.ok or not self.capture or not self.conv:
+            return b""
+        out = bytearray()
+        for _ in range(64):
+            pkt = wt.UINT()
+            hr = _com_vcall(self.capture, 5, HRESULT, [ctypes.POINTER(wt.UINT)], ctypes.byref(pkt))
+            if hr < 0 or pkt.value == 0:
+                break
+            guard = 0
+            while pkt.value > 0 and guard < 256:
+                guard += 1
+                data = ctypes.c_void_p()
+                frames = wt.UINT()
+                flags = wt.DWORD()
+                devpos = ctypes.c_uint64()
+                qpc = ctypes.c_uint64()
+                hr = _com_vcall(
+                    self.capture, 3, HRESULT,
+                    [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wt.UINT),
+                     ctypes.POINTER(wt.DWORD), ctypes.POINTER(ctypes.c_uint64),
+                     ctypes.POINTER(ctypes.c_uint64)],
+                    ctypes.byref(data), ctypes.byref(frames), ctypes.byref(flags),
+                    ctypes.byref(devpos), ctypes.byref(qpc))
+                if hr < 0:
+                    break
+                n = int(frames.value)
+                if n > 0:
+                    ba = max(1, self.conv.block_align)
+                    if flags.value & AUDCLNT_BUFFERFLAGS_SILENT or not data.value:
+                        raw = bytes(n * ba)
+                    else:
+                        raw = ctypes.string_at(data.value, n * ba)
+                    out.extend(self.conv.feed(raw, n))
+                _com_vcall(self.capture, 4, HRESULT, [wt.UINT], n)
+                hr = _com_vcall(self.capture, 5, HRESULT, [ctypes.POINTER(wt.UINT)], ctypes.byref(pkt))
+                if hr < 0:
+                    break
+        now = time.perf_counter()
+        last = self._last_wall
+        self._last_wall = now
+        dt = 0.0 if last is None else max(0.0, min(0.25, now - last))
+        got_frames = len(out) // 4
+        self._carry += dt * AUDIO_TARGET_SR - got_frames
+        if self._carry < -AUDIO_TARGET_SR * 0.25:
+            self._carry = -AUDIO_TARGET_SR * 0.25
+        pad_frames = int(self._carry)
+        if pad_frames >= 120:
+            self._carry -= pad_frames
+            pcm_out = bytes(pad_frames * 4) + bytes(out)
+        else:
+            pcm_out = bytes(out)
+        return pcm_out
+
+    def close(self):
+        self.ok = False
+        for obj, idx in ((self.capture, None), (self.client, None), (self.device, None), (self.enumerator, None)):
+            if obj:
+                try:
+                    if obj is self.client:
+                        _com_vcall(obj, 11, HRESULT, [])  # IAudioClient.Stop
+                except Exception:
+                    pass
+                _com_release(obj)
+        self.capture = self.client = self.device = self.enumerator = None
+        if self._fmt_ptr is not None and self._fmt_ptr.value:
+            try:
+                ole32.CoTaskMemFree(self._fmt_ptr)
+            except Exception:
+                pass
+        self._fmt_ptr = None
+
+
+import warnings
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)
+    try:
+        import audioop as _audioop
+    except Exception:
+        _audioop = None
+
+
+def _mix_pcm(a: bytes, b: bytes) -> bytes:
+    if not a:
+        return b
+    if not b:
+        return a
+    n = max(len(a), len(b)) // 4 * 4
+    if _audioop is not None:
+        # 常见等长 20 ms 块直接用 C 实现饱和加法，避免逐样本 Python 循环
+        aa = a[:len(a) // 4 * 4]
+        bb = b[:len(b) // 4 * 4]
+        if len(aa) != n:
+            aa = aa + bytes(n - len(aa))
+        if len(bb) != n:
+            bb = bb + bytes(n - len(bb))
+        return _audioop.add(aa, bb, 2)
+    aa = array.array("h")
+    aa.frombytes(a[:len(a) // 4 * 4])
+    bb = array.array("h")
+    bb.frombytes(b[:len(b) // 4 * 4])
+    if len(aa) < n // 2:
+        aa.extend([0] * (n // 2 - len(aa)))
+    if len(bb) < n // 2:
+        bb.extend([0] * (n // 2 - len(bb)))
+    out = array.array("h", [0]) * (n // 2)
+    for i in range(n // 2):
+        v = aa[i] + bb[i]
+        out[i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+    return out.tobytes()
+
+
+class GdiGrabber:
+    """复用 GDI 设备上下文与 32 位 DIB Section，按帧抓取 top-down BGRA 字节串。"""
+
+    def __init__(self, x: int, y: int, w: int, h: int):
+        self.x, self.y, self.w, self.h = x, y, w, h
+        self.hdc_screen = None
+        self.hdc_mem = None
+        self.hbmp = None
+        self.old = None
+        self.bits = c_void()
+        self.size = w * h * 4
+        try:
+            self.hdc_screen = user32.GetDC(None)
+            if not self.hdc_screen:
+                raise OSError("无法获取屏幕 DC")
+            self.hdc_mem = gdi32.CreateCompatibleDC(self.hdc_screen)
+            if not self.hdc_mem:
+                raise OSError("无法创建内存 DC")
+            bi = BITMAPINFO()
+            bi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bi.bmiHeader.biWidth = w
+            bi.bmiHeader.biHeight = -h  # 负高度 = top-down
+            bi.bmiHeader.biPlanes = 1
+            bi.bmiHeader.biBitCount = 32
+            bi.bmiHeader.biCompression = 0
+            self.hbmp = gdi32.CreateDIBSection(
+                self.hdc_mem, ctypes.byref(bi), 0, ctypes.byref(self.bits), None, 0)
+            if not self.hbmp:
+                raise OSError("CreateDIBSection 失败")
+            self.old = gdi32.SelectObject(self.hdc_mem, self.hbmp)
+        except Exception:
+            self.close()
+            raise
+
+    def capture(self):
+        """只抓屏到复用的 32 位 DIB，不复制成 Python bytes；调用后用 self.bits / self.size 读取。"""
+        ok = gdi32.BitBlt(
+            self.hdc_mem, 0, 0, self.w, self.h,
+            self.hdc_screen, self.x, self.y, SRCCOPY | CAPTUREBLT)
+        if not ok:
+            raise OSError("BitBlt 失败")
+        return self.bits, self.size
+
+    def grab(self) -> bytes:
+        self.capture()
+        return ctypes.string_at(self.bits, self.size)
+
+    def close(self):
+        try:
+            if self.old and self.hdc_mem:
+                gdi32.SelectObject(self.hdc_mem, self.old)
+        except Exception:
+            pass
+        self.old = None
+        try:
+            if self.hbmp:
+                gdi32.DeleteObject(self.hbmp)
+        except Exception:
+            pass
+        self.hbmp = None
+        try:
+            if self.hdc_mem:
+                gdi32.DeleteDC(self.hdc_mem)
+        except Exception:
+            pass
+        self.hdc_mem = None
+        try:
+            if self.hdc_screen:
+                user32.ReleaseDC(None, self.hdc_screen)
+        except Exception:
+            pass
+        self.hdc_screen = None
+
+
+class _BgraScaler:
+    """用 GDI StretchBlt 在内存 DIB 间缩放摄像头 BGRA 帧（保持 32 位 top-down 字节序）。"""
+
+    def __init__(self):
+        self.hdc_screen = None
+        self.hdc_src = None
+        self.hdc_dst = None
+        self.hbmp_src = None
+        self.hbmp_dst = None
+        self.old_src = None
+        self.old_dst = None
+        self.bits_src = c_void()
+        self.bits_dst = c_void()
+        self.native = (0, 0, 0, 0)
+
+    def _ensure(self, sw: int, sh: int, dw: int, dh: int):
+        if self.native == (sw, sh, dw, dh) and self.hdc_dst:
+            return
+        self.close()
+        self.hdc_screen = user32.GetDC(None)
+        if not self.hdc_screen:
+            raise OSError("无法获取屏幕 DC")
+        self.hdc_src = gdi32.CreateCompatibleDC(self.hdc_screen)
+        self.hdc_dst = gdi32.CreateCompatibleDC(self.hdc_screen)
+        if not self.hdc_src or not self.hdc_dst:
+            raise OSError("无法创建缩放用内存 DC")
+
+        def make_dib(dc, w, h, bits_ref):
+            bi = BITMAPINFO()
+            bi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bi.bmiHeader.biWidth = w
+            bi.bmiHeader.biHeight = -h
+            bi.bmiHeader.biPlanes = 1
+            bi.bmiHeader.biBitCount = 32
+            bi.bmiHeader.biCompression = 0
+            hb = gdi32.CreateDIBSection(dc, ctypes.byref(bi), 0, ctypes.byref(bits_ref), None, 0)
+            if not hb:
+                raise OSError("CreateDIBSection 失败")
+            return hb
+
+        self.hbmp_src = make_dib(self.hdc_src, sw, sh, self.bits_src)
+        self.old_src = gdi32.SelectObject(self.hdc_src, self.hbmp_src)
+        self.hbmp_dst = make_dib(self.hdc_dst, dw, dh, self.bits_dst)
+        self.old_dst = gdi32.SelectObject(self.hdc_dst, self.hbmp_dst)
+        gdi32.SetStretchBltMode(self.hdc_dst, COLORONCOLOR_MODE)
+        gdi32.SetBrushOrgEx(self.hdc_dst, 0, 0, None)
+        self.native = (sw, sh, dw, dh)
+
+    def scale(self, src: bytes, sw: int, sh: int, dw: int, dh: int) -> bytes:
+        self._ensure(sw, sh, dw, dh)
+        need = sw * sh * 4
+        ctypes.memmove(self.bits_src, src[:need], need)
+        ok = gdi32.StretchBlt(
+            self.hdc_dst, 0, 0, dw, dh, self.hdc_src, 0, 0, sw, sh, SRCCOPY)
+        if not ok:
+            raise OSError("StretchBlt 失败")
+        return ctypes.string_at(self.bits_dst, dw * dh * 4)
+
+    def close(self):
+        for dc, old, bmp in ((self.hdc_src, self.old_src, self.hbmp_src),
+                             (self.hdc_dst, self.old_dst, self.hbmp_dst)):
+            try:
+                if old and dc:
+                    gdi32.SelectObject(dc, old)
+            except Exception:
+                pass
+            try:
+                if bmp:
+                    gdi32.DeleteObject(bmp)
+            except Exception:
+                pass
+            try:
+                if dc:
+                    gdi32.DeleteDC(dc)
+            except Exception:
+                pass
+        try:
+            if self.hdc_screen:
+                user32.ReleaseDC(None, self.hdc_screen)
+        except Exception:
+            pass
+        self.hdc_screen = self.hdc_src = self.hdc_dst = None
+        self.hbmp_src = self.hbmp_dst = None
+        self.old_src = self.old_dst = None
+        self.bits_src = c_void()
+        self.bits_dst = c_void()
+        self.native = (0, 0, 0, 0)
+
+
+class CameraCapture(threading.Thread):
+    """后台摄像头采集线程（Media Foundation Source Reader -> RGB32 帧）。无摄像头时自动退出。"""
+
+    def __init__(self):
+        super().__init__(daemon=True, name="camera-capture")
+        self._stop_evt = threading.Event()
+        self._lock = threading.Lock()
+        self._latest: tuple[bytes, int, int, float] | None = None
+        self.ok = False
+        self.available = False
+        self.error: str | None = None
+        self.frame_count = 0
+
+    def get_frame(self):
+        with self._lock:
+            return self._latest
+
+    def stop(self):
+        self._stop_evt.set()
+
+    def _read_loop(self, reader, w: int, h: int, stride: int) -> None:
+        stream_idx = wt.DWORD()
+        stream_flags = wt.DWORD()
+        ts = ctypes.c_int64()
+        size = w * h * 4
+        while not self._stop_evt.is_set():
+            sample = ctypes.c_void_p()
+            hr = _com_vcall(
+                reader, 9, HRESULT,
+                [wt.DWORD, wt.DWORD, ctypes.POINTER(wt.DWORD), ctypes.POINTER(wt.DWORD),
+                 ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_void_p)],
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, ctypes.byref(stream_idx),
+                ctypes.byref(stream_flags), ctypes.byref(ts), ctypes.byref(sample))
+            if hr < 0:
+                if not self._stop_evt.is_set():
+                    logging.warning("摄像头 ReadSample 失败 0x%08X", hr & 0xFFFFFFFF)
+                break
+            if not sample.value:
+                if stream_flags.value & 0x2:  # EOS
+                    break
+                continue
+            try:
+                buf = ctypes.c_void_p()
+                hr = _com_vcall(sample, 41, HRESULT, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(buf))
+                if hr < 0 or not buf.value:
+                    continue
+                try:
+                    ptr = ctypes.c_void_p()
+                    max_len = wt.DWORD()
+                    cur_len = wt.DWORD()
+                    hr = _com_vcall(
+                        buf, 3, HRESULT,
+                        [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wt.DWORD), ctypes.POINTER(wt.DWORD)],
+                        ctypes.byref(ptr), ctypes.byref(max_len), ctypes.byref(cur_len))
+                    if hr < 0:
+                        continue
+                    try:
+                        raw = ctypes.string_at(ptr.value, min(cur_len.value, max_len.value))
+                    finally:
+                        _com_vcall(buf, 4, HRESULT, [])
+                    row_bytes = w * 4
+                    if abs(stride) >= row_bytes and len(raw) >= row_bytes * h:
+                        if stride < 0:
+                            fixed = bytearray(size)
+                            for y in range(h):
+                                src_off = (h - 1 - y) * abs(stride)
+                                fixed[y * row_bytes:(y + 1) * row_bytes] = raw[src_off:src_off + row_bytes]
+                            frame = bytes(fixed)
+                        elif stride == row_bytes:
+                            frame = raw[:size]
+                        else:
+                            fixed = bytearray(size)
+                            for y in range(h):
+                                src_off = y * stride
+                                fixed[y * row_bytes:(y + 1) * row_bytes] = raw[src_off:src_off + row_bytes]
+                            frame = bytes(fixed)
+                        with self._lock:
+                            self._latest = (frame, w, h, time.perf_counter())
+                        self.frame_count += 1
+                    else:
+                        logging.warning("摄像头帧大小异常 raw=%d stride=%d %dx%d", len(raw), stride, w, h)
+                finally:
+                    _com_release(buf)
+            finally:
+                _com_release(sample)
+
+    def run(self):
+        ole_ok = False
+        mf_ok = False
+        attrs = ctypes.c_void_p()
+        arr = None
+        act = None
+        source = None
+        reader = None
+        try:
+            _hr_check(ole32.CoInitializeEx(None, 2), "摄像头 CoInitializeEx")
+            ole_ok = True
+            _hr_check(mfplat.MFStartup(MF_VERSION, MFSTARTUP_FULL), "摄像头 MFStartup")
+            mf_ok = True
+            hr = mfplat.MFCreateAttributes(ctypes.byref(attrs), 1)
+            _hr_check(hr, "MFCreateAttributes")
+            _attr_set_guid(attrs, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                           MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)
+            arr_ptr = ctypes.POINTER(ctypes.c_void_p)()
+            count = wt.UINT()
+            hr = mf.MFEnumDeviceSources(attrs, ctypes.byref(arr_ptr), ctypes.byref(count))
+            _hr_check(hr, "MFEnumDeviceSources")
+            arr = arr_ptr
+            if not arr_ptr or count.value <= 0:
+                logging.info("未检测到摄像头，跳过画中画")
+                self.error = "未检测到摄像头"
+                return
+            act_val = arr_ptr[0]
+            if not act_val:
+                logging.info("未检测到摄像头，跳过画中画")
+                self.error = "未检测到摄像头"
+                return
+            act = ctypes.c_void_p(act_val)
+            source = ctypes.c_void_p()
+            hr = _com_vcall(act, 33, HRESULT, [ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)],
+                            ctypes.byref(IID_IMFMediaSource), ctypes.byref(source))
+            _hr_check(hr, "IMFActivate.ActivateObject")
+            reader = ctypes.c_void_p()
+            hr = mfreadwrite.MFCreateSourceReaderFromMediaSource(source, None, ctypes.byref(reader))
+            _hr_check(hr, "MFCreateSourceReaderFromMediaSource")
+            target = ctypes.c_void_p()
+            _hr_check(mfplat.MFCreateMediaType(ctypes.byref(target)), "MFCreateMediaType camera")
+            _attr_set_guid(target, MF_MT_MAJOR_TYPE, MFMediaType_Video)
+            _attr_set_guid(target, MF_MT_SUBTYPE, MFVideoFormat_RGB32)
+            _attr_set_u32(target, MF_MT_INTERLACE_MODE, 2)
+            hr = _com_vcall(reader, 7, HRESULT, [wt.DWORD, ctypes.c_void_p, ctypes.c_void_p],
+                            MF_SOURCE_READER_FIRST_VIDEO_STREAM, None, target)
+            _com_release(target)
+            if hr < 0:
+                raise OSError(f"SetCurrentMediaType(RGB32) 0x{hr & 0xFFFFFFFF:08X}")
+            cur = ctypes.c_void_p()
+            hr = _com_vcall(reader, 6, HRESULT, [wt.DWORD, ctypes.POINTER(ctypes.c_void_p)],
+                            MF_SOURCE_READER_FIRST_VIDEO_STREAM, ctypes.byref(cur))
+            _hr_check(hr, "GetCurrentMediaType")
+            try:
+                fs = _attr_get_u64(cur, MF_MT_FRAME_SIZE)
+                w, h = fs >> 32, fs & 0xFFFFFFFF
+                try:
+                    stride = _attr_get_u32(cur, MF_MT_DEFAULT_STRIDE)
+                    if stride >= 0x80000000:
+                        stride -= 0x100000000
+                except Exception:
+                    stride = w * 4
+            finally:
+                _com_release(cur)
+            if w <= 0 or h <= 0:
+                raise OSError(f"摄像头分辨率异常 {w}x{h}")
+            self.ok = True
+            self.available = True
+            logging.info("摄像头画中画已启动：%dx%d stride=%s", w, h, stride)
+            self._read_loop(reader, w, h, stride)
+        except Exception as e:
+            if not self._stop_evt.is_set():
+                self.error = str(e) or type(e).__name__
+                logging.warning("摄像头画中画不可用：%s", self.error)
+        finally:
+            self.ok = False
+            if reader:
+                _com_release(reader)
+            if source:
+                _com_release(source)
+            if arr:
+                try:
+                    cnt = count.value if 'count' in locals() else 0
+                    for i in range(cnt):
+                        try:
+                            v = arr[i]
+                            if v:
+                                _com_release(ctypes.c_void_p(v))
+                        except Exception:
+                            pass
+                    ole32.CoTaskMemFree(ctypes.cast(arr, ctypes.c_void_p))
+                except Exception:
+                    pass
+            if attrs:
+                _com_release(attrs)
+            if mf_ok:
+                try:
+                    mfplat.MFShutdown()
+                except Exception:
+                    pass
+            if ole_ok:
+                try:
+                    ole32.CoUninitialize()
+                except Exception:
+                    pass
+
+
+def _composite_pip(frame: bytearray, w: int, h: int, cam_frame: tuple[bytes, int, int, float],
+                   scaler: _BgraScaler) -> bool:
+    """把摄像头画面按比例缩放并带 2px 浅色边框合成到录屏帧右下角（BGRA）。"""
+    if cam_frame is None:
+        return False
+    cam, cw, ch, _ts = cam_frame
+    if cw <= 0 or ch <= 0 or not cam:
+        return False
+    max_w = min(300, max(96, int(w * 0.28)))
+    max_h = min(224, max(72, int(h * 0.32)))
+    margin = 12
+    avail_w = max(32, w - margin * 2 - 4)
+    avail_h = max(24, h - margin * 2 - 4)
+    max_w = min(max_w, avail_w)
+    max_h = min(max_h, avail_h)
+    scale = min(max_w / cw, max_h / ch)
+    dw = max(32, int(cw * scale))
+    dh = max(24, int(ch * scale))
+    if dw + margin * 2 + 4 > w or dh + margin * 2 + 4 > h:
+        scale = min((w - margin * 2 - 4) / cw, (h - margin * 2 - 4) / ch)
+        dw = max(16, int(cw * scale))
+        dh = max(16, int(ch * scale))
+    try:
+        scaled = scaler.scale(cam, cw, ch, dw, dh)
+    except Exception:
+        logging.exception("摄像头画面缩放失败")
+        return False
+    x = max(margin, w - dw - margin)
+    y = max(margin, h - dh - margin)
+    border = 2
+    # 边框（浅灰 BGR）
+    bx0, by0 = max(0, x - border), max(0, y - border)
+    bx1, by1 = min(w, x + dw + border), min(h, y + dh + border)
+    row_line = bytes([235, 235, 235, 255]) * (bx1 - bx0)
+    for yy in range(by0, min(h, y)):
+        frame[(yy * w + bx0) * 4:(yy * w + bx1) * 4] = row_line
+    for yy in range(min(h, y + dh), by1):
+        frame[(yy * w + bx0) * 4:(yy * w + bx1) * 4] = row_line
+    for yy in range(max(by0, y), min(h, y + dh)):
+        frame[(yy * w + bx0) * 4:(yy * w + x) * 4] = bytes([235, 235, 235, 255]) * (x - bx0)
+        line_x1 = min(w, x + dw + border)
+        if line_x1 > x + dw:
+            frame[(yy * w + x + dw) * 4:(yy * w + line_x1) * 4] = bytes([235, 235, 235, 255]) * (line_x1 - x - dw)
+    row_len = dw * 4
+    for yy in range(dh):
+        dy = y + yy
+        if dy >= h:
+            break
+        src_off = yy * row_len
+        dst_off = (dy * w + x) * 4
+        frame[dst_off:dst_off + row_len] = scaled[src_off:src_off + row_len]
+    return True
+
+
+class _MfRecorder:
+    """IMF SinkWriter 封装：输入 RGB32（top-down BGRA），输出 H.264 MP4；可选 PCM->AAC 音轨。"""
+
+    def __init__(self, path: Path, width: int, height: int, fps: int = 30, bitrate: int | None = None,
+                 audio: bool = False):
+        self.path = str(path)
+        self.width = max(2, width - (width & 1))
+        self.height = max(2, height - (height & 1))
+        self.fps = fps
+        self.bitrate = bitrate or max(800_000, min(12_000_000, self.width * self.height * 4))
+        self.use_audio = bool(audio)
+        self.writer = ctypes.c_void_p()
+        self.stream = wt.DWORD()
+        self.out_type = ctypes.c_void_p()
+        self.in_type = ctypes.c_void_p()
+        self.audio_stream = wt.DWORD()
+        self.audio_out_type = None
+        self.audio_in_type = None
+        self.sample = None
+        self.buffer = None
+        self.started = False
+        self.frames = 0
+        self.last_time = -1
+        self.audio_chunks = 0
+
+    def open(self):
+        out_type = ctypes.c_void_p()
+        _hr_check(mfplat.MFCreateMediaType(ctypes.byref(out_type)), "MFCreateMediaType out")
+        self.out_type = out_type
+        _attr_set_guid(out_type, MF_MT_MAJOR_TYPE, MFMediaType_Video)
+        _attr_set_guid(out_type, MF_MT_SUBTYPE, MFVideoFormat_H264)
+        _attr_set_u32(out_type, MF_MT_AVG_BITRATE, self.bitrate)
+        _attr_set_u32(out_type, MF_MT_MPEG2_PROFILE, 66)  # Baseline
+        _attr_set_u32(out_type, MF_MT_INTERLACE_MODE, 2)  # Progressive
+        _attr_set_u64(out_type, MF_MT_FRAME_SIZE, (self.width << 32) | self.height)
+        _attr_set_u64(out_type, MF_MT_FRAME_RATE, (self.fps << 32) | 1)
+        _attr_set_u64(out_type, MF_MT_PIXEL_ASPECT_RATIO, (1 << 32) | 1)
+        _hr_check(mfreadwrite.MFCreateSinkWriterFromURL(
+            self.path, None, None, ctypes.byref(self.writer)), "MFCreateSinkWriterFromURL")
+        writer = self.writer
+        _hr_check(_com_vcall(writer, 3, ctypes.c_long,
+                             [ctypes.c_void_p, ctypes.POINTER(wt.DWORD)],
+                             out_type, ctypes.byref(self.stream)), "AddStream")
+
+        in_type = ctypes.c_void_p()
+        _hr_check(mfplat.MFCreateMediaType(ctypes.byref(in_type)), "MFCreateMediaType in")
+        self.in_type = in_type
+        _attr_set_guid(in_type, MF_MT_MAJOR_TYPE, MFMediaType_Video)
+        _attr_set_guid(in_type, MF_MT_SUBTYPE, MFVideoFormat_RGB32)
+        _attr_set_u32(in_type, MF_MT_INTERLACE_MODE, 2)
+        _attr_set_u64(in_type, MF_MT_FRAME_SIZE, (self.width << 32) | self.height)
+        _attr_set_u64(in_type, MF_MT_FRAME_RATE, (self.fps << 32) | 1)
+        _attr_set_u64(in_type, MF_MT_PIXEL_ASPECT_RATIO, (1 << 32) | 1)
+        _attr_set_u32(in_type, MF_MT_DEFAULT_STRIDE, self.width * 4)
+        _hr_check(_com_vcall(writer, 4, ctypes.c_long,
+                             [wt.DWORD, ctypes.c_void_p, ctypes.c_void_p],
+                             self.stream, in_type, None), "SetInputMediaType")
+
+        if self.use_audio:
+            self._open_audio(writer)
+        _hr_check(_com_vcall(writer, 5, ctypes.c_long, []), "BeginWriting")
+        self.started = True
+
+    def _open_audio(self, writer):
+        out_type = ctypes.c_void_p()
+        _hr_check(mfplat.MFCreateMediaType(ctypes.byref(out_type)), "MFCreateMediaType audio out")
+        _attr_set_guid(out_type, MF_MT_MAJOR_TYPE, MFMediaType_Audio)
+        _attr_set_guid(out_type, MF_MT_SUBTYPE, MFAudioFormat_AAC)
+        _attr_set_u32(out_type, MF_MT_AUDIO_BITS_PER_SAMPLE, 16)
+        _attr_set_u32(out_type, MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_TARGET_SR)
+        _attr_set_u32(out_type, MF_MT_AUDIO_NUM_CHANNELS, 2)
+        _attr_set_u32(out_type, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16000)
+        self.audio_out_type = out_type
+        stream_idx = wt.DWORD()
+        _hr_check(_com_vcall(writer, 3, ctypes.c_long,
+                             [ctypes.c_void_p, ctypes.POINTER(wt.DWORD)],
+                             out_type, ctypes.byref(stream_idx)), "AddStream audio")
+        self.audio_stream = stream_idx
+        in_type = ctypes.c_void_p()
+        _hr_check(mfplat.MFCreateMediaType(ctypes.byref(in_type)), "MFCreateMediaType audio in")
+        self.audio_in_type = in_type
+        _attr_set_guid(in_type, MF_MT_MAJOR_TYPE, MFMediaType_Audio)
+        _attr_set_guid(in_type, MF_MT_SUBTYPE, MFAudioFormat_PCM)
+        _attr_set_u32(in_type, MF_MT_AUDIO_BITS_PER_SAMPLE, 16)
+        _attr_set_u32(in_type, MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_TARGET_SR)
+        _attr_set_u32(in_type, MF_MT_AUDIO_NUM_CHANNELS, 2)
+        _attr_set_u32(in_type, MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)
+        _attr_set_u32(in_type, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AUDIO_TARGET_SR * 4)
+        _hr_check(_com_vcall(writer, 4, ctypes.c_long,
+                             [wt.DWORD, ctypes.c_void_p, ctypes.c_void_p],
+                             self.audio_stream.value, in_type, None), "SetInputMediaType audio")
+
+    def _write_sample(self, stream_idx: int, data: bytes, t_ticks: int, dur_ticks: int):
+        self._write_sample_src(stream_idx, data, len(data), t_ticks, dur_ticks)
+
+    def _write_sample_src(self, stream_idx: int, src, size: int, t_ticks: int, dur_ticks: int):
+        buf = ctypes.c_void_p()
+        sample = ctypes.c_void_p()
+        _hr_check(mfplat.MFCreateMemoryBuffer(size, ctypes.byref(buf)), "MFCreateMemoryBuffer")
+        try:
+            ptr = ctypes.c_void_p()
+            max_len = wt.DWORD()
+            cur_len = wt.DWORD()
+            _hr_check(_com_vcall(
+                buf, 3, ctypes.c_long,
+                [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wt.DWORD),
+                 ctypes.POINTER(wt.DWORD)],
+                ctypes.byref(ptr), ctypes.byref(max_len), ctypes.byref(cur_len)), "Lock")
+            ctypes.memmove(ptr, src, size)
+            _hr_check(_com_vcall(buf, 4, ctypes.c_long, []), "Unlock")
+            _hr_check(_com_vcall(buf, 6, ctypes.c_long, [wt.DWORD], size), "SetCurrentLength")
+            _hr_check(mfplat.MFCreateSample(ctypes.byref(sample)), "MFCreateSample")
+            _hr_check(_com_vcall(sample, 42, ctypes.c_long, [ctypes.c_void_p], buf), "AddBuffer")
+            _hr_check(_com_vcall(sample, 36, ctypes.c_long, [ctypes.c_int64], t_ticks), "SetSampleTime")
+            _hr_check(_com_vcall(sample, 38, ctypes.c_long, [ctypes.c_int64], dur_ticks), "SetSampleDuration")
+            _hr_check(_com_vcall(self.writer, 6, ctypes.c_long,
+                                 [wt.DWORD, ctypes.c_void_p], stream_idx, sample), "WriteSample")
+        finally:
+            _com_release(sample)
+            _com_release(buf)
+
+    def write(self, frame: bytes, t_sec: float, duration_sec: float):
+        size = self.width * self.height * 4
+        if len(frame) != size:
+            raise ValueError(f"frame size {len(frame)} != {size}")
+        t = int(max(0.0, t_sec) * 10_000_000)
+        if t <= self.last_time:
+            t = self.last_time + 1
+        dur = max(1, int(duration_sec * 10_000_000))
+        self._write_sample(self.stream.value, frame, t, dur)
+        self.last_time = t
+        self.frames += 1
+
+    def write_bits(self, bits_ptr, t_sec: float, duration_sec: float):
+        """直接从 GdiGrabber 的 DIB 内存写入编码器，省掉每帧 bytes 分配和一次 8 MB 拷贝。"""
+        size = self.width * self.height * 4
+        t = int(max(0.0, t_sec) * 10_000_000)
+        if t <= self.last_time:
+            t = self.last_time + 1
+        dur = max(1, int(duration_sec * 10_000_000))
+        src = ctypes.c_void_p(bits_ptr) if isinstance(bits_ptr, int) else bits_ptr
+        self._write_sample_src(self.stream.value, src, size, t, dur)
+        self.last_time = t
+        self.frames += 1
+
+    def write_audio(self, pcm: bytes, t_sec: float, frames: int):
+        if not self.use_audio or frames <= 0:
+            return
+        pcm = pcm[:frames * 4]
+        if len(pcm) < frames * 4:
+            frames = len(pcm) // 4
+            pcm = pcm[:frames * 4]
+        if frames <= 0:
+            return
+        t = max(0, int(max(0.0, t_sec) * 10_000_000))
+        dur = max(1, int(round(frames * 10_000_000.0 / AUDIO_TARGET_SR)))
+        self._write_sample(self.audio_stream.value, pcm, t, dur)
+        self.audio_chunks += 1
+
+    def close(self):
+        if self.started and self.writer:
+            try:
+                _com_vcall(self.writer, 11, ctypes.c_long, [])
+            except Exception:
+                logging.exception("结束编码失败")
+            self.started = False
+        for obj in (self.audio_in_type, self.audio_out_type, self.in_type, self.out_type, self.writer):
+            _com_release(obj)
+        self.audio_in_type = self.audio_out_type = self.in_type = self.out_type = self.writer = None
+
+
+class ScreenRecorder(threading.Thread):
+    """后台录屏线程：GDI 抓屏 + H.264/AAC MP4；支持暂停/继续、分段、系统声音/麦克风、摄像头画中画。"""
+
+    AUDIO_CHUNK_BYTES = 3840  # 20 ms @ 48 kHz stereo s16le
+
+    def __init__(self, x: int, y: int, w: int, h: int, path: Path | str,
+                 fps: int = 30, bitrate: int | None = None,
+                 audio_system: bool = False, audio_mic: bool = False,
+                 camera_pip: bool = False):
+        super().__init__(daemon=True, name="screen-recorder")
+        self.x, self.y = int(x), int(y)
+        raw_w, raw_h = int(w), int(h)
+        self.w = max(2, raw_w - (raw_w & 1))
+        self.h = max(2, raw_h - (raw_h & 1))
+        self.fps = fps
+        self.path = Path(path)
+        self.out_dir = self.path.parent
+        self.tmp_path = self.path.with_name(self.path.stem + ".tmp.mp4")
+        self.bitrate = bitrate
+        self.audio_system = bool(audio_system)
+        self.audio_mic = bool(audio_mic)
+        self.camera_pip = bool(camera_pip)
+        self.audio_enabled = False
+        self.camera_active = False
+        self.segment_no = 1
+        self.saved_segments: list[dict] = []
+        self.last_segment_frames = 0
+        self.frames = 0
+        self.error: str | None = None
+        self.output_path: str | None = None
+        self.done = threading.Event()
+        self._stop_evt = threading.Event()
+        self._pause_evt = threading.Event()
+        self._split_evt = threading.Event()
+        self._lock = threading.Lock()
+        self._t0: float | None = None
+        self._pause_started: float | None = None
+        self._paused_total = 0.0
+        self._camera = None
+        self._captures = []
+
+    @property
+    def paused(self) -> bool:
+        return self._pause_evt.is_set()
+
+    def pause(self):
+        with self._lock:
+            if self._t0 is not None and not self._pause_evt.is_set():
+                self._pause_started = time.perf_counter()
+                self._pause_evt.set()
+
+    def resume(self):
+        with self._lock:
+            if self._pause_evt.is_set():
+                if self._pause_started is not None:
+                    self._paused_total += time.perf_counter() - self._pause_started
+                    self._pause_started = None
+                self._pause_evt.clear()
+
+    def toggle_pause(self) -> bool:
+        if self.paused:
+            self.resume()
+            return False
+        self.pause()
+        return True
+
+    def stop(self):
+        self._stop_evt.set()
+
+    def split(self):
+        """结束当前分段并立即开始下一段（同一录制会话，共享选区/音频/摄像头）。"""
+        if self.done.is_set() or self._stop_evt.is_set():
+            return
+        if self.paused:
+            self.resume()
+        self._split_evt.set()
+
+    def elapsed(self) -> float:
+        with self._lock:
+            if self._t0 is None:
+                return 0.0
+            now = time.perf_counter()
+            paused = self._paused_total
+            if self._pause_started is not None:
+                paused += now - self._pause_started
+            return max(0.0, now - self._t0 - paused)
+
+    @staticmethod
+    def _tmp_for(path: Path) -> Path:
+        return path.with_name(path.stem + ".tmp.mp4")
+
+    def _open_recorder(self, path: Path):
+        tmp = self._tmp_for(path)
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        want_audio = bool(self._captures)
+        rec = _MfRecorder(tmp, self.w, self.h, self.fps, self.bitrate, audio=want_audio)
+        try:
+            rec.open()
+            self.audio_enabled = want_audio
+            return rec, tmp
+        except Exception:
+            try:
+                rec.close()
+            except Exception:
+                pass
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            if want_audio:
+                logging.warning("音频编码初始化失败，回退为无声录屏", exc_info=True)
+                rec2 = _MfRecorder(tmp, self.w, self.h, self.fps, self.bitrate, audio=False)
+                rec2.open()
+                self.audio_enabled = False
+                return rec2, tmp
+            raise
+
+    @staticmethod
+    def _finish_segment(rec: _MfRecorder, path: Path, tmp: Path) -> dict:
+        seg_frames = rec.frames
+        try:
+            rec.close()
+        except Exception:
+            logging.exception("关闭分段编码器失败")
+        if seg_frames > 0 and tmp.exists() and tmp.stat().st_size > 0:
+            try:
+                os.replace(tmp, path)
+                return {"path": str(path), "frames": seg_frames, "error": None}
+            except OSError as e:
+                return {"path": str(path), "frames": seg_frames, "error": f"保存录屏失败：{e}"}
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        return {"path": str(path), "frames": seg_frames, "error": "未录制到有效画面"}
+
+    def _drop_capture(self, cap):
+        try:
+            self._captures.remove(cap)
+        except ValueError:
+            pass
+        try:
+            cap.close()
+        except Exception:
+            pass
+
+    def _drain_audio(self):
+        for cap in list(self._captures):
+            try:
+                cap.read_pcm()
+            except Exception as e:
+                logging.warning("%s采集读取失败：%s", cap.desc, e)
+                self._drop_capture(cap)
+
+    def _read_audio(self) -> bytes:
+        pcm = b""
+        for cap in list(self._captures):
+            try:
+                b = cap.read_pcm()
+            except Exception as e:
+                logging.warning("%s采集读取失败：%s", cap.desc, e)
+                self._drop_capture(cap)
+                continue
+            if b:
+                pcm = b if not pcm else _mix_pcm(pcm, b)
+        return pcm
+
+    @staticmethod
+    def _flush_audio(rec: _MfRecorder, pending: bytearray, base: float | None,
+                     written_frames: int, now_elapsed: float, flush_all: bool):
+        if not rec.use_audio or not pending:
+            return base, written_frames
+        chunk_size = ScreenRecorder.AUDIO_CHUNK_BYTES
+        while len(pending) >= chunk_size or (flush_all and len(pending) >= 4):
+            if len(pending) >= chunk_size:
+                chunk = bytes(pending[:chunk_size])
+                del pending[:chunk_size]
+            else:
+                n = len(pending) // 4 * 4
+                if n <= 0:
+                    pending.clear()
+                    break
+                chunk = bytes(pending[:n])
+                del pending[:n]
+            frames = len(chunk) // 4
+            if frames <= 0:
+                continue
+            if base is None:
+                base = max(0.0, now_elapsed - frames / float(AUDIO_TARGET_SR))
+            t_audio = base + written_frames / float(AUDIO_TARGET_SR)
+            try:
+                rec.write_audio(chunk, t_audio, frames)
+            except Exception:
+                logging.warning("写入音轨失败，后续按无声视频继续", exc_info=True)
+                rec.use_audio = False
+                pending.clear()
+                break
+            written_frames += frames
+        return base, written_frames
+
+    def run(self):
+        ole_ok = False
+        mf_ok = False
+        grabber = None
+        seg_rec = None
+        seg_path = self.path
+        seg_tmp = self.tmp_path
+        cam = None
+        scaler = None
+        self._captures = []
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            _hr_check(ole32.CoInitializeEx(None, 2), "CoInitializeEx")
+            ole_ok = True
+            _hr_check(mfplat.MFStartup(MF_VERSION, MFSTARTUP_FULL), "MFStartup")
+            mf_ok = True
+
+            if self.audio_system:
+                try:
+                    cap = _WasapiCapture(True).open()
+                    self._captures.append(cap)
+                    logging.info("系统声音采集已启动")
+                except Exception as e:
+                    logging.warning("系统声音采集不可用：%s", e)
+            if self.audio_mic:
+                try:
+                    cap = _WasapiCapture(False).open()
+                    self._captures.append(cap)
+                    logging.info("麦克风采集已启动")
+                except Exception as e:
+                    logging.warning("麦克风采集不可用（可能被隐私权限禁用）：%s", e)
+            if self.camera_pip:
+                cam = CameraCapture()
+                cam.start()
+                self._camera = cam
+                scaler = _BgraScaler()
+
+            grabber = GdiGrabber(self.x, self.y, self.w, self.h)
+            seg_rec, seg_tmp = self._open_recorder(seg_path)
+            self.tmp_path = seg_tmp
+            with self._lock:
+                self._t0 = time.perf_counter()
+                self._paused_total = 0.0
+                self._pause_started = None
+            frame_dur = 1.0 / self.fps
+            next_frame = time.perf_counter()
+            last_ts = -1.0
+            seg_audio_base: float | None = None
+            audio_written = 0
+            audio_pending = bytearray()
+            cam_last_log = 0.0
+            while not self._stop_evt.is_set():
+                if self._split_evt.is_set():
+                    self._split_evt.clear()
+                    if seg_rec is not None:
+                        seg_audio_base, audio_written = self._flush_audio(
+                            seg_rec, audio_pending, seg_audio_base, audio_written,
+                            self.elapsed(), flush_all=True)
+                        res = self._finish_segment(seg_rec, seg_path, seg_tmp)
+                        if res["frames"] > 0:
+                            self.frames += res["frames"]
+                            self.saved_segments.append(res)
+                            logging.info("录屏分段 #%d 已保存 %s frames=%s error=%s",
+                                         self.segment_no, res["path"], res["frames"], res["error"])
+                        seg_rec = None
+                    self.segment_no += 1
+                    seg_path = make_recording_path(self.out_dir)
+                    seg_rec, seg_tmp = self._open_recorder(seg_path)
+                    self.tmp_path = seg_tmp
+                    with self._lock:
+                        self._t0 = time.perf_counter()
+                        self._paused_total = 0.0
+                        self._pause_started = None
+                        self._pause_evt.clear()
+                    seg_audio_base = None
+                    audio_written = 0
+                    audio_pending.clear()
+                    last_ts = -1.0
+                    next_frame = time.perf_counter()
+                    logging.info("开始录屏分段 #%d -> %s", self.segment_no, seg_path)
+                    continue
+                if self._pause_evt.is_set():
+                    self._drain_audio()
+                    time.sleep(0.02)
+                    next_frame = time.perf_counter()
+                    continue
+                now = time.perf_counter()
+                if now < next_frame:
+                    time.sleep(min(0.008, max(0.001, next_frame - now)))
+                    continue
+                grabber.capture()
+                ts = self.elapsed()
+                if ts <= last_ts:
+                    ts = last_ts + 0.0001
+                wrote_frame = False
+                if cam is not None and scaler is not None:
+                    cf = cam.get_frame()
+                    if cf is not None:
+                        frame = bytearray(ctypes.string_at(grabber.bits, grabber.size))
+                        if _composite_pip(frame, self.w, self.h, cf, scaler):
+                            self.camera_active = True
+                            if not cam_last_log:
+                                cam_last_log = now
+                        else:
+                            cam_last_log = now
+                        seg_rec.write(frame, ts, frame_dur)
+                        wrote_frame = True
+                if not wrote_frame:
+                    seg_rec.write_bits(grabber.bits, ts, frame_dur)
+                last_ts = ts
+                next_frame += frame_dur
+                if next_frame < now - 0.25:
+                    next_frame = now + frame_dur
+                if seg_rec.use_audio:
+                    pcm = self._read_audio()
+                    if pcm:
+                        audio_pending.extend(pcm)
+                    seg_audio_base, audio_written = self._flush_audio(
+                        seg_rec, audio_pending, seg_audio_base, audio_written,
+                        self.elapsed(), flush_all=False)
+
+            # 正常停止：冲刷音频并完成最后一段
+            if seg_rec is not None:
+                seg_audio_base, audio_written = self._flush_audio(
+                    seg_rec, audio_pending, seg_audio_base, audio_written,
+                    self.elapsed(), flush_all=True)
+                res = self._finish_segment(seg_rec, seg_path, seg_tmp)
+                seg_rec = None
+                self.frames += res["frames"]
+                self.last_segment_frames = res["frames"]
+                if res["error"] == "未录制到有效画面":
+                    if not self.saved_segments:
+                        self.error = "未录制到有效画面"
+                    else:
+                        self.output_path = None
+                elif res["error"]:
+                    self.error = res["error"]
+                else:
+                    self.output_path = res["path"]
+        except Exception as e:
+            logging.exception("录屏线程失败")
+            self.error = str(e) or type(e).__name__
+            if seg_rec is not None:
+                try:
+                    seg_rec.close()
+                except Exception:
+                    pass
+            try:
+                tmp = self._tmp_for(seg_path)
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+        finally:
+            if self._camera is not None:
+                try:
+                    self._camera.stop()
+                    self._camera.join(timeout=1.0)
+                except Exception:
+                    pass
+                self._camera = None
+            if scaler is not None:
+                try:
+                    scaler.close()
+                except Exception:
+                    pass
+            for cap in list(getattr(self, "_captures", [])):
+                try:
+                    cap.close()
+                except Exception:
+                    pass
+            if grabber is not None:
+                try:
+                    grabber.close()
+                except Exception:
+                    pass
+            if mf_ok:
+                try:
+                    mfplat.MFShutdown()
+                except Exception:
+                    pass
+            if ole_ok:
+                try:
+                    ole32.CoUninitialize()
+                except Exception:
+                    pass
+            if self.error:
+                try:
+                    if self.tmp_path.exists():
+                        self.tmp_path.unlink()
+                except OSError:
+                    pass
+            self.done.set()
+
+
+def make_recording_path(directory: Path | None = None) -> Path:
+    """生成不重名的录屏输出路径：默认 用户目录\\Videos\\SnapSeek\\SnapSeek_YYYYMMDD_HHMMSS.mp4。"""
+    out_dir = Path(directory) if directory is not None else REC_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    base = time.strftime("SnapSeek_%Y%m%d_%H%M%S")
+    p = out_dir / f"{base}.mp4"
+    n = 1
+    while p.exists():
+        p = out_dir / f"{base}_{n}.mp4"
+        n += 1
+    return p
 
 
 # ==========================================================================
@@ -1453,19 +2985,108 @@ HOTKEY_DEFAULT_TEXT = {
 }
 
 
+def parse_hotkey_text(text: str) -> tuple[int, int] | None:
+    """解析 'F1' / 'Ctrl+Alt+S' 这样的热键文本，返回 (mods, vk)（不含 MOD_NOREPEAT）。"""
+    if not text or not isinstance(text, str):
+        return None
+    parts = [p.strip() for p in text.split("+") if p.strip()]
+    if not parts:
+        return None
+    mods = 0
+    vk = None
+    for part in parts:
+        low = part.lower()
+        if low in ("ctrl", "control"):
+            mods |= MOD_CONTROL
+        elif low in ("alt", "menu"):
+            mods |= MOD_ALT
+        elif low == "shift":
+            mods |= MOD_SHIFT
+        else:
+            if vk is not None:
+                return None
+            p = part.upper()
+            if re.fullmatch(r"F([1-9]|1[0-9]|2[0-4])", p):
+                vk = 0x6F + int(p[1:])
+            elif re.fullmatch(r"[A-Z0-9]", p):
+                vk = ord(p)
+            else:
+                return None
+    if vk is None:
+        return None
+    # 非功能键必须搭配修饰键，避免抢占普通打字按键
+    if not (0x70 <= vk <= 0x87) and mods == 0:
+        return None
+    return mods, vk
+
+
+def load_settings() -> dict:
+    data = dict(DEFAULT_SETTINGS)
+    try:
+        raw = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if k not in DEFAULT_SETTINGS:
+                    continue
+                if k.startswith("hotkey_"):
+                    if isinstance(v, str) and parse_hotkey_text(v):
+                        data[k] = v.strip()
+                elif isinstance(v, bool):
+                    data[k] = v
+    except (OSError, ValueError):
+        pass
+    return data
+
+
+def save_settings(settings: dict) -> bool:
+    try:
+        SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        SETTINGS_PATH.write_text(
+            json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
+        return True
+    except OSError:
+        logging.exception("保存设置失败")
+        return False
+
+
+def build_hotkey_prefs(settings: dict) -> list[tuple[int, list[tuple[int, int]]]]:
+    """根据设置生成热键注册候选表：首选自定义键，失败后按默认候选降级。"""
+    def make_prefs(default_idx: int, key_name: str):
+        defaults = list(HOTKEY_PREFS[default_idx][1])
+        parsed = parse_hotkey_text(settings.get(key_name, ""))
+        prefs = []
+        if parsed:
+            prefs.append((parsed[0] | MOD_NOREPEAT, parsed[1]))
+        seen = set(prefs)
+        for m, v in defaults:
+            if (m, v) not in seen:
+                prefs.append((m, v))
+                seen.add((m, v))
+        return prefs
+
+    return [
+        (HK_SHOT_ID, make_prefs(0, "hotkey_shot")),
+        (HK_FIND_ID, []),
+        (HK_REC_ID, make_prefs(2, "hotkey_rec")),
+    ]
+
+
 class HotkeyThread(threading.Thread):
     """独立线程注册全局热键并跑 GetMessage 消息循环，按下后把热键 id 放进队列。
     同一消息循环里安装 WH_KEYBOARD_LL 低级键盘钩子，识别“双击 Ctrl”呼出搜索面板。"""
 
-    def __init__(self, q: "queue.Queue"):
+    def __init__(self, q: "queue.Queue", prefs: list | None = None):
         super().__init__(daemon=True, name="hotkey-thread")
         self.q = q
+        self.prefs = prefs if prefs is not None else HOTKEY_PREFS
         self.names: dict[int, str] = {}   # 实际注册成功的热键文本
         self.failed: list[int] = []
         self.double_ctrl_ok = False
         self._last_ctrl_up = 0.0
         self._hook = None
         self._hook_proc = None            # 持有回调对象引用，防止被垃圾回收
+        self._tid: int | None = None
+        self._registered: list[int] = []
 
     def _hook_cb(self, n_code, w_param, l_param):
         if n_code == 0:
@@ -1504,14 +3125,16 @@ class HotkeyThread(threading.Thread):
 
     def run(self) -> None:
         msg = wt.MSG()
+        self._tid = kernel32.GetCurrentThreadId()
         # 先取一次消息，确保线程消息队列已经建立，RegisterHotKey 才能投递 WM_HOTKEY
         user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
-        for hid, prefs in HOTKEY_PREFS:
+        for hid, prefs in self.prefs:
             if not prefs:
                 continue    # 该动作不注册全局组合键（如搜索面板由双击 Ctrl 触发）
             for mods, vk in prefs:
                 if user32.RegisterHotKey(None, hid, mods, vk):
                     self.names[hid] = hotkey_text(mods, vk)
+                    self._registered.append(hid)
                     logging.info("热键注册成功 %s = %s", hid, self.names[hid])
                     break
                 logging.warning(
@@ -1527,9 +3150,23 @@ class HotkeyThread(threading.Thread):
                 break
             if msg.message == WM_HOTKEY:
                 self.q.put(int(msg.wParam))
+        for hid in self._registered:
+            try:
+                user32.UnregisterHotKey(None, hid)
+            except Exception:
+                pass
+        self._registered.clear()
         if self._hook:
             user32.UnhookWindowsHookEx(self._hook)
             self._hook = None
+
+    def stop(self):
+        self._tid = getattr(self, "_tid", None)
+        if self._tid:
+            try:
+                user32.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
+            except Exception:
+                pass
 
 
 class EventWatcher(threading.Thread):
@@ -1638,16 +3275,19 @@ def set_autostart(enabled: bool) -> bool:
 
 class TrayIcon(threading.Thread):
     """系统托盘图标线程（右下角通知区域）。
-    左键单击：呼出/收起搜索面板；右键菜单：打开搜索面板 / 立即截图 / 开机自启动 / 退出。
+    左键单击：呼出/收起搜索面板；右键菜单：打开搜索面板 / 立即截图 / 开始录屏 / 设置 / 开机自启动 / 退出。
     动作通过 queue 投递给 Tk 主循环，本线程不直接操作 Tk。"""
     MENU_FIND = 1
     MENU_SHOT = 2
     MENU_QUIT = 3
     MENU_AUTOSTART = 4
+    MENU_REC = 5
+    MENU_SETTINGS = 6
 
-    def __init__(self, q: "queue.Queue"):
+    def __init__(self, q: "queue.Queue", hotkey_labels: dict | None = None):
         super().__init__(daemon=True, name="tray-thread")
         self.q = q
+        self.hotkey_labels = hotkey_labels if hotkey_labels is not None else {"shot": "F1", "rec": "F2"}
         self.hwnd = None
         self.hicon = None
         self.ok = False
@@ -1711,12 +3351,15 @@ class TrayIcon(threading.Thread):
         nid.uID = TRAY_UID
         nid.uCallbackMessage = WM_TRAY_CALLBACK
         nid.hIcon = self.hicon
-        nid.szTip = "SnapSeek · F1 截图 / 双击 Ctrl 搜索"
+        shot_hk = self.hotkey_labels.get("shot", "F1")
+        rec_hk = self.hotkey_labels.get("rec", "F2")
+        nid.szTip = f"SnapSeek · {shot_hk} 截图 / {rec_hk} 录屏 / 双击 Ctrl 搜索"
         flags = NIF_MESSAGE | NIF_ICON | NIF_TIP
         if show_balloon:
             flags |= NIF_INFO
             nid.szInfoTitle = APP_NAME
-            nid.szInfo = "已最小化到右下角托盘。按 F1 截图，双击 Ctrl 搜索；右键托盘图标可退出。"
+            nid.szInfo = (f"已最小化到右下角托盘。{shot_hk} 截图，{rec_hk} 录屏，"
+                          "双击 Ctrl 搜索；右键托盘图标可设置或退出。")
             nid.dwInfoFlags = NIIF_INFO
         nid.uFlags = flags
         ok = bool(shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)))
@@ -1778,8 +3421,12 @@ class TrayIcon(threading.Thread):
         menu = user32.CreatePopupMenu()
         if not menu:
             return
+        shot_hk = self.hotkey_labels.get("shot", "F1")
+        rec_hk = self.hotkey_labels.get("rec", "F2")
         user32.AppendMenuW(menu, MF_STRING, self.MENU_FIND, "打开搜索面板（双击 Ctrl）")
-        user32.AppendMenuW(menu, MF_STRING, self.MENU_SHOT, "立即截图（F1）")
+        user32.AppendMenuW(menu, MF_STRING, self.MENU_SHOT, f"立即截图（{shot_hk}）")
+        user32.AppendMenuW(menu, MF_STRING, self.MENU_REC, f"开始/停止录屏（{rec_hk}）")
+        user32.AppendMenuW(menu, MF_STRING, self.MENU_SETTINGS, "设置热键与录屏…")
         auto_on = autostart_enabled()
         user32.AppendMenuW(
             menu, MF_STRING | (MF_CHECKED if auto_on else 0),
@@ -1799,6 +3446,10 @@ class TrayIcon(threading.Thread):
             self.q.put(HK_FIND_ID)
         elif cmd == self.MENU_SHOT:
             self.q.put(HK_SHOT_ID)
+        elif cmd == self.MENU_REC:
+            self.q.put(HK_REC_ID)
+        elif cmd == self.MENU_SETTINGS:
+            self.q.put(HK_SETTINGS_ID)
         elif cmd == self.MENU_AUTOSTART:
             # 勾选状态即时切换（下次打开菜单按注册表实际状态显示）
             set_autostart(not autostart_enabled())
@@ -5822,6 +7473,7 @@ class Palette:
         self.win.bind("<FocusOut>", self._on_focus_out, add="+")
         self.listbox.bind("<Double-Button-1>", self._on_dblclick)
         self.listbox.bind("<ButtonRelease-1>", lambda ev: self.entry.focus_set())
+        self.listbox.bind("<Button-3>", self._on_right_click)
         self._search_worker = _PaletteSearchWorker(DB_PATH)
 
     # ---- 显隐 ----
@@ -6094,6 +7746,50 @@ class Palette:
         if 0 <= idx < len(self.items):
             self._activate(idx, "open")
 
+    def _on_right_click(self, e):
+        idx = self.listbox.nearest(e.y)
+        if idx < 0 or idx >= len(self.items):
+            return "break"
+        kind, _label, payload, _icon = self.items[idx]
+        if kind not in ("file", "dir"):
+            return "break"
+        self.listbox.selection_clear(0, "end")
+        self.listbox.selection_set(idx)
+        self.listbox.activate(idx)
+        menu = tk.Menu(self.win, tearoff=0)
+        menu.add_command(
+            label="打开文件夹" if kind == "dir" else "打开所在文件夹",
+            command=lambda p=payload, d=(kind == "dir"): self._reveal_path(p, d),
+        )
+        try:
+            menu.tk_popup(e.x_root, e.y_root)
+        finally:
+            try:
+                menu.grab_release()
+            except tk.TclError:
+                pass
+            menu.destroy()
+        return "break"
+
+    def _reveal_path(self, path: str, is_dir: bool):
+        px, py = self.win.winfo_x() + 30, self.win.winfo_y() + 80
+        self.hide()
+        try:
+            if is_dir and os.path.isdir(path):
+                os.startfile(path)
+                return
+            if not os.path.exists(path):
+                parent = os.path.dirname(path)
+                if parent and os.path.isdir(parent):
+                    os.startfile(parent)
+                else:
+                    toast(self.app, "文件已不存在", px, py)
+                return
+            subprocess.Popen(f'explorer /select,"{path}"')
+        except OSError as e:
+            logging.warning("打开所在文件夹失败 %s: %s", path, e)
+            toast(self.app, f"打开失败：{e}", px, py)
+
     def _activate(self, idx: int, mode: str):
         if idx < 0 or idx >= len(self.items):
             return
@@ -6149,6 +7845,798 @@ class Palette:
 
 
 # ==========================================================================
+# 录屏界面：区域选择 / 3 秒倒计时 / 悬浮控制条
+# ==========================================================================
+class RecSelectOverlay:
+    """全屏压暗的录屏区域选择层：拖动框选录制区域，Enter 录全屏（虚拟桌面），Esc 取消。"""
+
+    def __init__(self, app: "App", on_rect, on_cancel=None):
+        self.app = app
+        self.on_rect = on_rect
+        self.on_cancel = on_cancel
+        self._closed = False
+        self.x0, self.y0, self.w, self.h = virtual_screen()
+        self.rgb = grab_rgb(self.x0, self.y0, self.w, self.h)
+        dim = self.rgb.translate(DIM_TABLE)
+        self.bg = tk.PhotoImage(data=rgb_to_ppm(dim, self.w, self.h))
+        self.sx = self.sy = 0
+        self.dragging = False
+        self.sel = None
+        self._binds: list[tuple[str, str]] = []
+
+        self.win = tk.Toplevel(app.root)
+        self.win.withdraw()
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.geometry(f"{self.w}x{self.h}+{self.x0}+{self.y0}")
+        self.win.configure(bg="#000000")
+        self.canvas = tk.Canvas(
+            self.win, width=self.w, height=self.h, bg="#000000",
+            highlightthickness=0, bd=0, cursor="crosshair",
+        )
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.create_image(0, 0, anchor="nw", image=self.bg)
+
+        # 顶部提示条
+        tip_w = min(self.w - 40, 620)
+        tx = (self.w - tip_w) // 2
+        self.canvas.create_rectangle(tx, 18, tx + tip_w, 58, fill="#0b1220", outline=C_ACCENT)
+        self.canvas.create_text(
+            self.w // 2, 38, fill="#ffffff", font=("Microsoft YaHei UI", 10),
+            text="拖动框选录制区域 · Enter 录制全屏 · Esc 取消",
+        )
+        self.rect = self.canvas.create_rectangle(
+            0, 0, 0, 0, outline="#ef4444", width=2, state="hidden")
+        self.lbl_bg = self.canvas.create_rectangle(
+            0, 0, 0, 0, fill="#0b1220", outline="#ef4444", state="hidden")
+        self.lbl = self.canvas.create_text(
+            0, 0, anchor="nw", fill="#ffffff",
+            font=("Microsoft YaHei UI", 9), text="", state="hidden",
+        )
+
+        self.canvas.bind("<Motion>", self._on_motion)
+        self.canvas.bind("<ButtonPress-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        r = app.root
+        for seq, cb in (("<Escape>", self._cancel), ("<Return>", self._fullscreen),
+                        ("<KP_Enter>", self._fullscreen)):
+            fid = r.bind_all(seq, cb)
+            self._binds.append((seq, fid))
+        self.canvas.bind("<Button-3>", self._cancel)
+
+        self.win.deiconify()
+        self.win.update_idletasks()
+        self.win.lift()
+        self.win.focus_force()
+        activate_top_window(self.win.winfo_id())
+
+    def _xy(self, e) -> tuple[int, int]:
+        try:
+            x = int(e.x_root) - self.x0
+            y = int(e.y_root) - self.y0
+        except AttributeError:
+            x, y = int(e.x), int(e.y)
+        return max(0, min(self.w - 1, x)), max(0, min(self.h - 1, y))
+
+    def _on_motion(self, e):
+        x, y = self._xy(e)
+        if self.dragging:
+            self._update_rect(x, y)
+
+    def _on_press(self, e):
+        self.sx, self.sy = self._xy(e)
+        self.dragging = True
+        self.sel = None
+        self.canvas.itemconfigure(self.rect, state="hidden")
+        self.canvas.itemconfigure(self.lbl_bg, state="hidden")
+        self.canvas.itemconfigure(self.lbl, state="hidden")
+
+    def _on_drag(self, e):
+        if not self.dragging:
+            return
+        x, y = self._xy(e)
+        self._update_rect(x, y)
+
+    def _update_rect(self, x: int, y: int):
+        x1, y1 = min(self.sx, x), min(self.sy, y)
+        x2, y2 = max(self.sx, x), max(self.sy, y)
+        cw, ch = x2 - x1, y2 - y1
+        self.sel = (x1, y1, cw, ch) if cw >= 2 and ch >= 2 else None
+        if self.sel is None:
+            self.canvas.itemconfigure(self.rect, state="hidden")
+            self.canvas.itemconfigure(self.lbl_bg, state="hidden")
+            self.canvas.itemconfigure(self.lbl, state="hidden")
+            return
+        self.canvas.coords(self.rect, x1, y1, x2, y2)
+        self.canvas.itemconfigure(self.rect, state="normal")
+        txt = f"{cw} × {ch}"
+        lx, ly = x1 + 4, max(0, y1 - 22)
+        self.canvas.coords(self.lbl_bg, lx, ly, lx + 92, ly + 20)
+        self.canvas.coords(self.lbl, lx + 6, ly + 3)
+        self.canvas.itemconfigure(self.lbl, text=txt, state="normal")
+        self.canvas.itemconfigure(self.lbl_bg, state="normal")
+
+    def _on_release(self, e):
+        if not self.dragging:
+            return
+        self.dragging = False
+        x, y = self._xy(e)
+        self._update_rect(x, y)
+        if self.sel is None:
+            return
+        cw, ch = self.sel[2], self.sel[3]
+        if cw < 16 or ch < 16:
+            self.sel = None
+            self.canvas.itemconfigure(self.rect, state="hidden")
+            self.canvas.itemconfigure(self.lbl_bg, state="hidden")
+            self.canvas.itemconfigure(self.lbl, state="hidden")
+            return
+        sx = self.x0 + self.sel[0]
+        sy = self.y0 + self.sel[1]
+        self.close()
+        if self.on_rect:
+            self.on_rect(sx, sy, cw, ch)
+
+    def _fullscreen(self, e=None):
+        self.close()
+        if self.on_rect:
+            self.on_rect(self.x0, self.y0, self.w, self.h)
+        return "break"
+
+    def _cancel(self, e=None):
+        self.close()
+        if self.on_cancel:
+            self.on_cancel()
+        return "break"
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        r = self.app.root
+        for seq, fid in self._binds:
+            try:
+                r.unbind_all(seq)
+            except tk.TclError:
+                pass
+            try:
+                r.deletecommand(fid)
+            except tk.TclError:
+                pass
+        self._binds.clear()
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+        self.bg = None
+        self.rgb = b""
+        if getattr(self.app, "rec_select", None) is self:
+            self.app.rec_select = None
+        force_repaint_screen_rect(self.x0, self.y0, self.w, self.h)
+
+
+class RecCountdown:
+    """录屏开始前的 3 秒倒计时小窗（不进入录制画面）。"""
+
+    def __init__(self, app: "App", x: int, y: int, w: int, h: int, on_done):
+        self.app = app
+        self.rect = (x, y, w, h)
+        self.on_done = on_done
+        self.remaining = 3
+        self._closed = False
+        self._job = None
+        self._esc_bind = None
+        self._binds: list[tuple[str, str]] = []
+
+        self.win = tk.Toplevel(app.root)
+        self.win.withdraw()
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        size = 150
+        cx = x + (w - size) // 2
+        cy = y + (h - size) // 2
+        self.win.geometry(f"{size}x{size}+{cx}+{cy}")
+        self.win.configure(bg="#111827")
+        cv = tk.Canvas(self.win, width=size, height=size, bg="#111827",
+                       highlightthickness=2, highlightbackground="#ef4444", bd=0)
+        cv.pack(fill="both", expand=True)
+        self.cv = cv
+        self.num = cv.create_text(size // 2, 62, fill="#ffffff",
+                                  font=("Segoe UI", 46, "bold"), text="3")
+        cv.create_text(size // 2, 118, fill="#cbd5e1",
+                       font=("Microsoft YaHei UI", 9), text="按 Esc 取消")
+        r = app.root
+        for seq, cb in (("<Escape>", self._esc),):
+            fid = r.bind_all(seq, cb)
+            self._binds.append((seq, fid))
+        self.win.deiconify()
+        self.win.update_idletasks()
+        self.win.lift()
+        self.win.focus_force()
+        activate_top_window(self.win.winfo_id())
+        self._job = self.win.after(1000, self._tick)
+
+    def _tick(self):
+        if self._closed:
+            return
+        self.remaining -= 1
+        if self.remaining <= 0:
+            self._finish()
+            return
+        try:
+            self.cv.itemconfigure(self.num, text=str(self.remaining))
+        except tk.TclError:
+            return
+        self._job = self.win.after(1000, self._tick)
+
+    def _esc(self, e=None):
+        self.cancel()
+        return "break"
+
+    def _finish(self):
+        if self._closed:
+            return
+        rect = self.rect
+        self.close()
+        self.app.rec_countdown = None
+        # 等倒计时窗口彻底从桌面消失再开始抓屏，避免录进倒计时
+        self.app.root.after(150, lambda: self._start(rect))
+
+    def _start(self, rect):
+        try:
+            if getattr(self.app, "_shutdown_done", False):
+                return
+            self.on_done(*rect)
+        except Exception:
+            logging.exception("启动录屏失败")
+
+    def cancel(self):
+        if self._closed:
+            return
+        self.close()
+        if getattr(self.app, "rec_countdown", None) is self:
+            self.app.rec_countdown = None
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self._job is not None:
+            try:
+                self.win.after_cancel(self._job)
+            except tk.TclError:
+                pass
+            self._job = None
+        r = self.app.root
+        for seq, fid in self._binds:
+            try:
+                r.unbind_all(seq)
+            except tk.TclError:
+                pass
+            try:
+                r.deletecommand(fid)
+            except tk.TclError:
+                pass
+        self._binds.clear()
+        x, y, w, h = self.rect
+        cx, cy = x + (w - 150) // 2, y + (h - 150) // 2
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+        force_repaint_screen_rect(cx, cy, 150, 150)
+
+
+class RecFrameOverlay:
+    """录制中的选区边框：四边红色细条，置顶显示、不抢焦点，并从录制画面中排除。"""
+
+    THICK = 3
+    COLOR = "#ef4444"
+
+    def __init__(self, app: "App", rect: tuple[int, int, int, int]):
+        self.app = app
+        self.rect = rect
+        self._wins: list[tk.Toplevel] = []
+        self._closed = False
+        self.affinity_ok = True
+        rx, ry, rw, rh = rect
+        vx, vy, vw, vh = virtual_screen()
+        t = self.THICK
+        right, bottom = rx + rw, ry + rh
+        vr, vb = vx + vw, vy + vh
+        # 默认画在选区外侧，不遮挡选区内容；贴屏幕边缘时改画在选区内侧
+        outer_x = rx - t >= vx and right + t <= vr
+        outer_y = ry - t >= vy and bottom + t <= vb
+        top_x = rx - t if outer_x else rx
+        top_w = rw + 2 * t if outer_x else rw
+        bottom_x, bottom_w = top_x, top_w
+        left_y = ry - t if outer_y else ry
+        left_h = rh + 2 * t if outer_y else rh
+        right_y, right_h = left_y, left_h
+        top_y = ry - t if ry - t >= vy else ry
+        bottom_y = bottom if bottom + t <= vb else bottom - t
+        left_x = rx - t if rx - t >= vx else rx
+        right_x = right if right + t <= vr else right - t
+        specs = (
+            (top_x, top_y, top_w, t),
+            (bottom_x, bottom_y, bottom_w, t),
+            (left_x, left_y, t, left_h),
+            (right_x, right_y, t, right_h),
+        )
+        for (x, y, w, h) in specs:
+            if w <= 0 or h <= 0:
+                continue
+            try:
+                win = tk.Toplevel(app.root)
+                win.withdraw()
+                win.overrideredirect(True)
+                win.attributes("-topmost", True)
+                win.configure(bg=self.COLOR)
+                win.geometry(f"{w}x{h}+{x}+{y}")
+                win.deiconify()
+                win.update_idletasks()
+                hwnd = user32.GetAncestor(win.winfo_id(), 2) or win.winfo_id()
+                try:
+                    ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                    user32.SetWindowLongW(
+                        hwnd, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+                except Exception:
+                    pass
+                try:
+                    ok = user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+                    if not ok:
+                        self.affinity_ok = False
+                        logging.warning(
+                            "录屏边框 SetWindowDisplayAffinity 失败 err=%s",
+                            ctypes.get_last_error())
+                except Exception:
+                    self.affinity_ok = False
+                    logging.exception("设置录屏边框抓屏排除失败")
+                self._wins.append(win)
+            except Exception:
+                logging.exception("创建录屏边框窗口失败 rect=(%s,%s,%s,%s)", x, y, w, h)
+        logging.info(
+            "录屏边框已创建 rect=(%s,%s,%s,%s) strips=%d excluded=%s",
+            rx, ry, rw, rh, len(self._wins), self.affinity_ok)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        for win in self._wins:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+        self._wins.clear()
+        if getattr(self.app, "rec_frame", None) is self:
+            self.app.rec_frame = None
+
+
+class RecControlBar:
+    """录制中的悬浮控制条：计时、分段、暂停/继续、分段/停止；可拖动，并从录制画面中排除。"""
+
+    def __init__(self, app: "App", recorder: ScreenRecorder, rect: tuple[int, int, int, int]):
+        self.app = app
+        self.recorder = recorder
+        self.rect = rect
+        self._closed = False
+        self._job = None
+        self._stopping = False
+        self.bar_w, self.bar_h = 372, 40
+        self._drag_off: tuple[int, int] | None = None
+        self._pressed: str | None = None
+        self._hit_regions = {
+            "pause": (150, 212),
+            "split": (218, 280),
+            "stop": (286, 362),
+        }
+        self._last_seg = 1
+
+        rx, ry, rw, rh = rect
+        vx, vy, vw, vh = virtual_screen()
+        # 优先放在选区外（下方 / 上方），空间不够时贴选区顶部，并尝试从抓屏中排除
+        if ry + rh + self.bar_h + 12 <= vy + vh:
+            bx = rx + (rw - self.bar_w) // 2
+            by = ry + rh + 8
+        elif ry - self.bar_h - 8 >= vy:
+            bx = rx + (rw - self.bar_w) // 2
+            by = ry - self.bar_h - 8
+        else:
+            bx = rx + max(8, (rw - self.bar_w) // 2)
+            by = ry + 12
+        bx = max(vx + 4, min(vx + vw - self.bar_w - 4, bx))
+        by = max(vy + 4, min(vy + vh - self.bar_h - 4, by))
+        self.bx, self.by = int(bx), int(by)
+
+        self.win = tk.Toplevel(app.root)
+        self.win.withdraw()
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.geometry(f"{self.bar_w}x{self.bar_h}+{self.bx}+{self.by}")
+        self.win.configure(bg="#111827")
+        cv = tk.Canvas(self.win, width=self.bar_w, height=self.bar_h, bg="#111827",
+                       highlightthickness=1, highlightbackground="#374151", bd=0,
+                       cursor="arrow")
+        cv.pack(fill="both", expand=True)
+        self.cv = cv
+        cv.create_oval(12, 14, 24, 26, fill="#ef4444", outline="")
+        self.timer_id = cv.create_text(
+            30, 20, anchor="w", text="00:00", fill="#ffffff",
+            font=("Segoe UI", 12, "bold"))
+        self.seg_id = cv.create_text(
+            98, 20, anchor="w", text="分段 1", fill="#93c5fd",
+            font=("Microsoft YaHei UI", 8))
+        cv.create_rectangle(150, 8, 212, 32, fill="#2b303b", outline="#3c4350")
+        self.pause_id = cv.create_text(
+            181, 20, text="暂停", fill="#e5e7eb", font=("Microsoft YaHei UI", 9))
+        cv.create_rectangle(218, 8, 280, 32, fill="#2b303b", outline="#3c4350")
+        self.split_id = cv.create_text(
+            249, 20, text="分段", fill="#e5e7eb", font=("Microsoft YaHei UI", 9))
+        cv.create_rectangle(286, 8, 362, 32, fill="#dc2626", outline="")
+        cv.create_text(324, 20, text="停止", fill="#ffffff",
+                       font=("Microsoft YaHei UI", 9))
+        cv.bind("<ButtonPress-1>", self._on_press)
+        cv.bind("<B1-Motion>", self._on_motion)
+        cv.bind("<ButtonRelease-1>", self._on_release)
+
+        self.win.deiconify()
+        self.win.update_idletasks()
+        try:
+            hwnd = user32.GetAncestor(self.win.winfo_id(), 2) or self.win.winfo_id()
+            ok = user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+            if not ok:
+                logging.warning("SetWindowDisplayAffinity 失败 err=%s", ctypes.get_last_error())
+        except Exception:
+            logging.exception("设置窗口抓屏排除失败")
+        self.win.lift()
+        self._update()
+
+    def _hit(self, x: int, y: int) -> str | None:
+        if not (6 <= y <= 34):
+            return None
+        for name, (x0, x1) in self._hit_regions.items():
+            if x0 <= x <= x1:
+                return name
+        return None
+
+    def _on_press(self, e):
+        if self._stopping:
+            return
+        hit = self._hit(int(e.x), int(e.y))
+        if hit:
+            self._pressed = hit
+            logging.info("录屏控制条按下：%s local=(%d,%d) bar=(%d,%d)",
+                         hit, int(e.x), int(e.y), self.bx, self.by)
+            return
+        self._pressed = None
+        self._drag_off = (int(e.x_root) - self.bx, int(e.y_root) - self.by)
+        logging.info("录屏控制条开始拖动 bar=(%d,%d)", self.bx, self.by)
+        try:
+            self.cv.configure(cursor="fleur")
+        except tk.TclError:
+            pass
+
+    def _on_motion(self, e):
+        if self._drag_off is None:
+            return
+        vx, vy, vw, vh = virtual_screen()
+        nx = max(vx + 4, min(vx + vw - self.bar_w - 4, int(e.x_root) - self._drag_off[0]))
+        ny = max(vy + 4, min(vy + vh - self.bar_h - 4, int(e.y_root) - self._drag_off[1]))
+        if (nx, ny) == (self.bx, self.by):
+            return
+        self.bx, self.by = nx, ny
+        try:
+            self.win.geometry(f"+{nx}+{ny}")
+        except tk.TclError:
+            pass
+
+    def _on_release(self, e):
+        if self._drag_off is not None:
+            self._drag_off = None
+            try:
+                self.cv.configure(cursor="arrow")
+            except tk.TclError:
+                pass
+            logging.info("录屏控制条拖动至 (%d,%d)", self.bx, self.by)
+            return
+        hit = self._pressed
+        self._pressed = None
+        if not hit or self._stopping:
+            return
+        if self._hit(int(e.x), int(e.y)) != hit:
+            return
+        if hit == "pause":
+            if self.recorder.paused:
+                self.recorder.resume()
+                logging.info("录屏控制条：继续")
+            else:
+                self.recorder.pause()
+                logging.info("录屏控制条：暂停")
+            self._update()
+        elif hit == "split":
+            self.app.split_recording()
+        elif hit == "stop":
+            logging.info("录屏控制条：停止")
+            self.app.stop_recording()
+
+    def set_stopping(self):
+        self._stopping = True
+        try:
+            self.cv.itemconfigure(self.pause_id, text="保存中")
+            self.cv.itemconfigure(self.timer_id, text="…")
+            self.cv.itemconfigure(self.split_id, text="分段")
+        except tk.TclError:
+            pass
+
+    def _update(self):
+        if self._closed:
+            return
+        try:
+            if not self._stopping:
+                self.cv.itemconfigure(
+                    self.pause_id, text="继续" if self.recorder.paused else "暂停")
+                sec = int(self.recorder.elapsed())
+                self.cv.itemconfigure(self.timer_id, text=f"{sec // 60:02d}:{sec % 60:02d}")
+                seg_now = self.recorder.segment_no
+                if seg_now != self._last_seg:
+                    self._last_seg = seg_now
+                    logging.info("录屏控制条：已切换到分段 %d", seg_now)
+                self.cv.itemconfigure(self.seg_id, text=f"分段 {seg_now}")
+        except tk.TclError:
+            return
+        self._job = self.win.after(200, self._update)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self._job is not None:
+            try:
+                self.win.after_cancel(self._job)
+            except tk.TclError:
+                pass
+            self._job = None
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+        if getattr(self.app, "rec_bar", None) is self:
+            self.app.rec_bar = None
+
+
+class SettingsDialog:
+    """设置窗口：自定义截图/录屏全局热键，开关系统声音/麦克风/摄像头画中画。"""
+
+    def __init__(self, app: "App", settings: dict):
+        self.app = app
+        self._closed = False
+        self.capturing: str | None = None
+        self.pending_shot = settings.get("hotkey_shot", "F1")
+        self.pending_rec = settings.get("hotkey_rec", "F2")
+        self.var_audio_sys = tk.BooleanVar(value=bool(settings.get("audio_system", True)))
+        self.var_audio_mic = tk.BooleanVar(value=bool(settings.get("audio_mic", True)))
+        self.var_camera = tk.BooleanVar(value=bool(settings.get("camera_pip", True)))
+        self.var_error = tk.StringVar(value="")
+
+        self.win = tk.Toplevel(app.root)
+        self.win.title("SnapSeek 设置")
+        self.win.configure(bg="#1e1f22")
+        self.win.resizable(False, False)
+        self.win.attributes("-topmost", True)
+        w, h = 480, 400
+        px, py = app.root.winfo_pointerxy()
+        mx0, my0, mx1, my1 = monitor_work_area_at(px, py)
+        x = max(mx0, min(mx1 - w, mx0 + (mx1 - mx0 - w) // 2))
+        y = max(my0, min(my1 - h, my0 + (my1 - my0 - h) // 2))
+        self.win.geometry(f"{w}x{h}+{x}+{y}")
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+
+        bg = "#1e1f22"
+        fg = "#e6e6e6"
+        dim = "#9aa0a6"
+        btn_bg = "#2b303b"
+        btn_act = "#3a4150"
+        tk.Label(self.win, text="快捷键", bg=bg, fg="#93c5fd",
+                 font=("Microsoft YaHei UI", 10, "bold"), anchor="w").place(x=24, y=18)
+        tk.Label(self.win, text="截图热键", bg=bg, fg=fg,
+                 font=("Microsoft YaHei UI", 9), anchor="w").place(x=24, y=52)
+        self.btn_shot = tk.Button(
+            self.win, text=self.pending_shot, width=20, anchor="w",
+            bg=btn_bg, fg=fg, activebackground=btn_act, activeforeground=fg,
+            relief="flat", font=("Consolas", 10), cursor="hand2",
+            command=lambda: self._begin_capture("shot"))
+        self.btn_shot.place(x=120, y=46)
+        tk.Label(self.win, text="录屏热键", bg=bg, fg=fg,
+                 font=("Microsoft YaHei UI", 9), anchor="w").place(x=24, y=92)
+        self.btn_rec = tk.Button(
+            self.win, text=self.pending_rec, width=20, anchor="w",
+            bg=btn_bg, fg=fg, activebackground=btn_act, activeforeground=fg,
+            relief="flat", font=("Consolas", 10), cursor="hand2",
+            command=lambda: self._begin_capture("rec"))
+        self.btn_rec.place(x=120, y=86)
+        tk.Label(self.win, text="点击按钮后按下新组合键（字母/数字需配合 Ctrl/Alt/Shift；Esc 取消捕获）",
+                 bg=bg, fg=dim, font=("Microsoft YaHei UI", 8), anchor="w").place(x=24, y=126)
+
+        tk.Label(self.win, text="录屏", bg=bg, fg="#93c5fd",
+                 font=("Microsoft YaHei UI", 10, "bold"), anchor="w").place(x=24, y=164)
+        for text, var, yy in (
+            ("录制系统声音（WASAPI loopback）", self.var_audio_sys, 198),
+            ("录制麦克风（无权限/无设备时自动跳过）", self.var_audio_mic, 230),
+            ("摄像头画中画（合成到视频右下角）", self.var_camera, 262),
+        ):
+            tk.Checkbutton(
+                self.win, text=text, variable=var, bg=bg, fg=fg,
+                activebackground=bg, activeforeground=fg, selectcolor="#2b303b",
+                highlightthickness=0, bd=0, font=("Microsoft YaHei UI", 9),
+                anchor="w").place(x=24, y=yy)
+        tk.Label(self.win, text="音频 AAC 128kbps / 48kHz 立体声；无音轨时自动按无声视频录制。",
+                 bg=bg, fg=dim, font=("Microsoft YaHei UI", 8), anchor="w").place(x=24, y=300)
+
+        self.lbl_error = tk.Label(self.win, textvariable=self.var_error, bg=bg, fg="#f87171",
+                                  font=("Microsoft YaHei UI", 8), anchor="w")
+        self.lbl_error.place(x=24, y=326)
+
+        def mkbtn(text, x, cmd, primary=False):
+            b = tk.Button(
+                self.win, text=text, width=11, height=1,
+                bg="#2563eb" if primary else btn_bg,
+                fg="#ffffff" if primary else fg,
+                activebackground="#1d4ed8" if primary else btn_act,
+                activeforeground="#ffffff", relief="flat",
+                font=("Microsoft YaHei UI", 9), cursor="hand2", command=cmd)
+            b.place(x=x, y=354)
+            return b
+
+        mkbtn("保存", 120, self._save, primary=True)
+        mkbtn("恢复默认", 214, self._restore_defaults)
+        mkbtn("取消", 308, self.close)
+
+        self.win.bind("<KeyPress>", self._on_key)
+        self.win.bind("<Escape>", self._on_escape)
+        self.win.deiconify()
+        self.win.update_idletasks()
+        self.win.lift()
+        self.win.focus_force()
+        try:
+            self.win.grab_set()
+        except tk.TclError:
+            pass
+
+    def _begin_capture(self, which: str):
+        self.capturing = which
+        self.var_error.set("")
+        btn = self.btn_shot if which == "shot" else self.btn_rec
+        try:
+            btn.configure(text="请按新快捷键…", bg="#3b82f6", fg="#ffffff")
+            self.win.focus_force()
+        except tk.TclError:
+            pass
+
+    def _cancel_capture(self):
+        self.capturing = None
+        try:
+            self.btn_shot.configure(text=self.pending_shot, bg="#2b303b", fg="#e6e6e6")
+            self.btn_rec.configure(text=self.pending_rec, bg="#2b303b", fg="#e6e6e6")
+        except tk.TclError:
+            pass
+
+    def _on_escape(self, e=None):
+        if self.capturing:
+            self._cancel_capture()
+            return "break"
+        self.close()
+        return "break"
+
+    @staticmethod
+    def _keysym_to_vk(keysym: str) -> int | None:
+        ks = keysym or ""
+        if 0 <= len(ks) <= 1 and ks.upper() in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789":
+            return ord(ks.upper())
+        if ks.upper().startswith("F") and ks[1:].isdigit():
+            n = int(ks[1:])
+            if 1 <= n <= 24:
+                return 0x6F + n
+        return None
+
+    def _on_key(self, e):
+        if not self.capturing:
+            return None
+        ks = str(e.keysym or "")
+        if ks in ("Escape",):
+            self._cancel_capture()
+            return "break"
+        if ks in ("Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R",
+                  "Caps_Lock", "Super_L", "Super_R", "Win_L", "Win_R", "Meta_L", "Meta_R",
+                  "ISO_Level3_Shift"):
+            return None
+        vk = self._keysym_to_vk(ks)
+        if vk is None:
+            self.var_error.set("仅支持 F1–F24、字母 A–Z、数字 0–9")
+            return "break"
+        st = int(getattr(e, "state", 0) or 0)
+        mods = 0
+        if st & 0x0004:
+            mods |= MOD_CONTROL
+        if st & 0x0001:
+            mods |= MOD_SHIFT
+        # Windows Tk：Alt 为 0x20000；0x0008 在本平台是 NumLock（Mod1 映射），不能当作 Alt
+        if st & 0x00020000:
+            mods |= MOD_ALT
+        if not (0x70 <= vk <= 0x87) and mods == 0:
+            self.var_error.set("字母/数字热键需搭配 Ctrl、Alt 或 Shift")
+            return "break"
+        text = hotkey_text(mods, vk)
+        if self.capturing == "shot":
+            if text == self.pending_rec:
+                self.var_error.set("截图热键不能与录屏热键相同")
+                return "break"
+            self.pending_shot = text
+        else:
+            if text == self.pending_shot:
+                self.var_error.set("录屏热键不能与截图热键相同")
+                return "break"
+            self.pending_rec = text
+        self.capturing = None
+        try:
+            self.btn_shot.configure(text=self.pending_shot, bg="#2b303b", fg="#e6e6e6")
+            self.btn_rec.configure(text=self.pending_rec, bg="#2b303b", fg="#e6e6e6")
+        except tk.TclError:
+            pass
+        self.var_error.set("")
+        return "break"
+
+    def _restore_defaults(self):
+        self.pending_shot = "F1"
+        self.pending_rec = "F2"
+        self.var_audio_sys.set(True)
+        self.var_audio_mic.set(True)
+        self.var_camera.set(True)
+        self.capturing = None
+        try:
+            self.btn_shot.configure(text=self.pending_shot, bg="#2b303b", fg="#e6e6e6")
+            self.btn_rec.configure(text=self.pending_rec, bg="#2b303b", fg="#e6e6e6")
+        except tk.TclError:
+            pass
+        self.var_error.set("")
+
+    def _save(self):
+        if self.capturing:
+            self._cancel_capture()
+        if not parse_hotkey_text(self.pending_shot) or not parse_hotkey_text(self.pending_rec):
+            self.var_error.set("热键格式无效")
+            return
+        if self.pending_shot == self.pending_rec:
+            self.var_error.set("截图与录屏热键不能相同")
+            return
+        new_settings = {
+            "hotkey_shot": self.pending_shot,
+            "hotkey_rec": self.pending_rec,
+            "audio_system": bool(self.var_audio_sys.get()),
+            "audio_mic": bool(self.var_audio_mic.get()),
+            "camera_pip": bool(self.var_camera.get()),
+        }
+        self.app.apply_settings(new_settings)
+        self.close()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.win.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+        if getattr(self.app, "settings_dialog", None) is self:
+            self.app.settings_dialog = None
+
+
+# ==========================================================================
 # 主程序
 # ==========================================================================
 class App:
@@ -6164,8 +8652,24 @@ class App:
         self.overlay: ShotOverlay | None = None
         self._shot_job = None
         self._shot_esc_fid = None
+        self.rec_select: RecSelectOverlay | None = None
+        self.rec_countdown: RecCountdown | None = None
+        self.recorder: ScreenRecorder | None = None
+        self.rec_bar: RecControlBar | None = None
+        self.rec_frame: RecFrameOverlay | None = None
+        self._rec_job = None
+        self._rec_seen_segments = 0
+        self.settings_dialog: SettingsDialog | None = None
         self.events: "queue.Queue[int]" = queue.Queue()
         self._shutdown_done = False
+        self.settings = load_settings()
+        self.settings["hotkey_shot"] = self.settings.get("hotkey_shot", "F1")
+        self.settings["hotkey_rec"] = self.settings.get("hotkey_rec", "F2")
+        self.hotkey_prefs = build_hotkey_prefs(self.settings)
+        self._tray_hotkeys = {
+            "shot": self.settings["hotkey_shot"],
+            "rec": self.settings["hotkey_rec"],
+        }
 
         self.indexer = Indexer(DB_PATH)
         self._seen_index_gen = self.indexer.generation
@@ -6174,10 +8678,10 @@ class App:
 
         self.palette = Palette(self)
 
-        self.hotkey_thread = HotkeyThread(self.events)
+        self.hotkey_thread = HotkeyThread(self.events, self.hotkey_prefs)
         self.hotkey_thread.start()
         EventWatcher(self.events).start()
-        self.tray = TrayIcon(self.events)
+        self.tray = TrayIcon(self.events, self._tray_hotkeys)
         self.tray.start()
         self._hk_labels_synced = False
 
@@ -6187,6 +8691,10 @@ class App:
             self.root.after(700, self.take_screenshot)
         elif initial_action == "--find":
             self.root.after(350, self.palette.show)
+        elif initial_action == "--record":
+            self.root.after(700, self.toggle_recording)
+        elif initial_action == "--settings":
+            self.root.after(400, self.open_settings)
 
     # ---- 日志 / 错误 ----
     @staticmethod
@@ -6220,21 +8728,84 @@ class App:
 
     def hotkey_text(self, hid: int) -> str:
         """实际生效的热键文本；热键线程还没注册完时先返回首选文本。"""
-        return self.hotkey_thread.names.get(hid) or HOTKEY_DEFAULT_TEXT.get(hid, "?")
+        actual = self.hotkey_thread.names.get(hid)
+        if actual:
+            return actual
+        if hid == HK_SHOT_ID:
+            return self.settings.get("hotkey_shot", "F1")
+        if hid == HK_REC_ID:
+            return self.settings.get("hotkey_rec", "F2")
+        return HOTKEY_DEFAULT_TEXT.get(hid, "?")
+
+    def _restart_hotkeys(self):
+        old = self.hotkey_thread
+        try:
+            old.stop()
+            old.join(timeout=1.2)
+        except Exception:
+            logging.exception("停止旧热键线程失败")
+        self.hotkey_prefs = build_hotkey_prefs(self.settings)
+        self.hotkey_thread = HotkeyThread(self.events, self.hotkey_prefs)
+        self.hotkey_thread.start()
+        self._hk_labels_synced = False
+
+    def apply_settings(self, new_settings: dict):
+        old = dict(self.settings)
+        self.settings = dict(new_settings)
+        save_settings(self.settings)
+        self._tray_hotkeys["shot"] = self.settings.get("hotkey_shot", "F1")
+        self._tray_hotkeys["rec"] = self.settings.get("hotkey_rec", "F2")
+        hotkeys_changed = (
+            old.get("hotkey_shot") != self.settings.get("hotkey_shot")
+            or old.get("hotkey_rec") != self.settings.get("hotkey_rec")
+        )
+        if hotkeys_changed:
+            self._restart_hotkeys()
+        logging.info(
+            "设置已保存 hotkey_shot=%s hotkey_rec=%s audio_system=%s audio_mic=%s camera_pip=%s",
+            self.settings.get("hotkey_shot"), self.settings.get("hotkey_rec"),
+            self.settings.get("audio_system"), self.settings.get("audio_mic"),
+            self.settings.get("camera_pip"),
+        )
+        px, py = self.root.winfo_pointerxy()
+        toast(self, "设置已保存" + ("，热键已更新" if hotkeys_changed else ""), px + 12, py + 16)
+        if hotkeys_changed:
+            self.root.after(900, self._warn_hotkey_failure)
+
+    def open_settings(self):
+        if self.settings_dialog is not None:
+            try:
+                self.settings_dialog.win.lift()
+                self.settings_dialog.win.focus_force()
+            except tk.TclError:
+                self.settings_dialog = None
+            return
+        if self.overlay is not None or self.rec_select is not None or \
+                self.rec_countdown is not None or self.recorder is not None:
+            self._cursor_toast("当前正在截图或录屏，结束后再打开设置")
+            return
+        if self.palette.visible:
+            self.palette.hide()
+        try:
+            self.settings_dialog = SettingsDialog(self, self.settings)
+        except Exception:
+            logging.exception("打开设置窗口失败")
+            self.settings_dialog = None
+            self._cursor_toast("打开设置窗口失败")
 
     def _warn_hotkey_failure(self):
-        if self.hotkey_thread.failed:
+        failed = list(self.hotkey_thread.failed)
+        if failed:
+            labels = {HK_SHOT_ID: "截图", HK_FIND_ID: "搜索", HK_REC_ID: "录屏"}
             names = []
-            if HK_SHOT_ID in self.hotkey_thread.failed:
-                names.append("截图（已尝试 " + "、".join(
-                    hotkey_text(m, v) for m, v in HOTKEY_PREFS[0][1]) + "）")
-            if HK_FIND_ID in self.hotkey_thread.failed and HOTKEY_PREFS[1][1]:
-                names.append("搜索（已尝试 " + "、".join(
-                    hotkey_text(m, v) for m, v in HOTKEY_PREFS[1][1]) + "）")
+            for hid, prefs in self.hotkey_thread.prefs:
+                if hid in failed:
+                    names.append(f"{labels.get(hid, hid)}（已尝试 " + "、".join(
+                        hotkey_text(m, v) for m, v in prefs) + "）")
             msg = (
                 "以下全局热键全部候选组合都注册失败（可能被其他程序占用）：\n  " + "\n  ".join(names)
-                + "\n\n可修改 snapseek.py 顶部 HOTKEY_PREFS 后重启，或用命令行：\n"
-                + "  python snapseek.py --shot   /   --find"
+                + "\n\n可在托盘右键菜单「设置热键与录屏…」里换一组快捷键，或用命令行：\n"
+                + "  python snapseek.py --shot   /   --find   /   --record"
             )
             logging.warning(msg)
             try:
@@ -6243,11 +8814,29 @@ class App:
             except Exception:
                 pass
 
+    def _notify_saved_segments(self, rec: ScreenRecorder):
+        segs = rec.saved_segments
+        while self._rec_seen_segments < len(segs):
+            i = self._rec_seen_segments + 1
+            seg = segs[self._rec_seen_segments]
+            self._rec_seen_segments = i
+            if seg.get("error"):
+                logging.warning("录屏分段 #%d 保存失败：%s", i, seg.get("error"))
+                self._cursor_toast(f"第 {i} 段保存失败：{seg.get('error')}")
+            else:
+                logging.info("录屏分段 #%d 已保存 %s frames=%s", i, seg.get("path"), seg.get("frames"))
+                name = Path(seg.get("path") or "?").name
+                self._cursor_toast(f"第 {i} 段已保存（{seg.get('frames', 0)} 帧）：{name}")
+
     # ---- 事件轮询 ----
     def _poll(self):
         # 热键线程注册完成后，若面板正开着就刷新一次，让命令里的热键文本变成实际生效的组合
         if not self._hk_labels_synced and self.hotkey_thread.names:
             self._hk_labels_synced = True
+            if HK_SHOT_ID in self.hotkey_thread.names:
+                self._tray_hotkeys["shot"] = self.hotkey_thread.names[HK_SHOT_ID]
+            if HK_REC_ID in self.hotkey_thread.names:
+                self._tray_hotkeys["rec"] = self.hotkey_thread.names[HK_REC_ID]
             if self.palette.visible:
                 self.palette.refresh(force=True)
         # 索引完成（启动扫描或目录监听增量更新）后，若搜索面板正开着且有输入，
@@ -6264,6 +8853,16 @@ class App:
             self.palette.poll_results()
         except Exception:
             logging.exception("读取后台搜索结果失败")
+        if self.recorder is not None:
+            try:
+                self._notify_saved_segments(self.recorder)
+            except Exception:
+                logging.exception("处理分段通知失败")
+            if self.recorder.done.is_set():
+                try:
+                    self._finish_recording()
+                except Exception:
+                    logging.exception("收尾录屏失败")
         while True:
             try:
                 ev = self.events.get_nowait()
@@ -6279,16 +8878,25 @@ class App:
         if ev in (HK_SHOT_ID, 102):
             self.take_screenshot()
         elif ev in (HK_FIND_ID, 101):
-            if self.overlay is None:
+            if self.overlay is None and self.rec_select is None and \
+                    self.rec_countdown is None and self.recorder is None:
                 self.palette.toggle()
+        elif ev in (HK_REC_ID, 104):
+            self.toggle_recording()
+        elif ev == HK_SETTINGS_ID or ev == 105:
+            self.open_settings()
         elif ev == 103:
             logging.info("收到退出事件")
             self.root.quit()
 
     # ---- 截图 ----
     def take_screenshot(self):
-        if self.overlay is not None:
+        if self.settings_dialog is not None:
             return
+        if self.overlay is not None or self.rec_select is not None or \
+                self.rec_countdown is not None or self.recorder is not None:
+            return
+        logging.info("进入截图流程")
         if getattr(self, "_shot_job", None) is not None:
             return  # 已有待执行截图，避免连按排多个定时器
         if self.palette.visible:
@@ -6341,6 +8949,156 @@ class App:
             px, py = self.root.winfo_pointerxy()
             toast(self, f"截图失败：{e}", px + 12, py + 16)
 
+    # ---- 录屏 ----
+    def toggle_recording(self):
+        """F2 / 托盘菜单 / --record 的统一入口：录制中则停止，选择/倒计时中则取消，否则开始选择区域。"""
+        if self.settings_dialog is not None:
+            return
+        if self.recorder is not None:
+            self.stop_recording()
+            return
+        if self.rec_countdown is not None:
+            self.rec_countdown.cancel()
+            return
+        if self.rec_select is not None:
+            self.rec_select._cancel()
+            return
+        if self.overlay is not None:
+            return
+        if getattr(self, "_rec_job", None) is not None:
+            return
+        if self.palette.visible:
+            self.palette.hide()
+            self._rec_job = self.root.after(60, self._open_rec_select)
+        else:
+            self._open_rec_select()
+
+    def _open_rec_select(self):
+        self._rec_job = None
+        if self._shutdown_done or self.rec_select is not None or self.recorder is not None:
+            return
+        if self.overlay is not None:
+            return
+        if self.palette.visible:
+            self.palette.hide()
+            self._rec_job = self.root.after(60, self._open_rec_select)
+            return
+        try:
+            self.rec_select = RecSelectOverlay(
+                self, self._on_rec_rect_chosen, self._on_rec_select_cancelled)
+        except Exception as e:
+            logging.exception("打开录屏区域选择失败")
+            self.rec_select = None
+            self._cursor_toast(f"录屏启动失败：{e}")
+
+    def _on_rec_select_cancelled(self):
+        self.rec_select = None
+
+    def _on_rec_rect_chosen(self, x: int, y: int, w: int, h: int):
+        self.rec_select = None
+        if self._shutdown_done or self.rec_countdown is not None or self.recorder is not None:
+            return
+        try:
+            self.rec_countdown = RecCountdown(self, x, y, w, h, self._start_recorder)
+        except Exception as e:
+            logging.exception("创建录屏倒计时失败")
+            self.rec_countdown = None
+            self._cursor_toast(f"录屏启动失败：{e}")
+
+    def _start_recorder(self, x: int, y: int, w: int, h: int):
+        if self._shutdown_done or self.recorder is not None:
+            return
+        try:
+            path = make_recording_path()
+            opts = self.settings
+            audio_sys = bool(opts.get("audio_system", True))
+            audio_mic = bool(opts.get("audio_mic", True))
+            camera_pip = bool(opts.get("camera_pip", True))
+            rec = ScreenRecorder(
+                x, y, w, h, path, fps=30,
+                audio_system=audio_sys, audio_mic=audio_mic, camera_pip=camera_pip)
+            self.recorder = rec
+            self._rec_seen_segments = 0
+            rec.start()
+            self.rec_bar = RecControlBar(self, rec, (x, y, w, h))
+            try:
+                self.rec_frame = RecFrameOverlay(self, (x, y, w, h))
+            except Exception:
+                logging.exception("创建录屏边框失败")
+                self.rec_frame = None
+            logging.info(
+                "开始录屏 region=(%s,%s,%s,%s) -> %s audio_system=%s audio_mic=%s camera_pip=%s frame=%s",
+                x, y, w, h, path, audio_sys, audio_mic, camera_pip,
+                self.rec_frame is not None)
+        except Exception as e:
+            logging.exception("启动录屏失败")
+            self.recorder = None
+            if self.rec_bar is not None:
+                try:
+                    self.rec_bar.close()
+                except Exception:
+                    pass
+                self.rec_bar = None
+            if self.rec_frame is not None:
+                try:
+                    self.rec_frame.close()
+                except Exception:
+                    pass
+                self.rec_frame = None
+            self._cursor_toast(f"录屏启动失败：{e}")
+
+    def stop_recording(self):
+        rec = self.recorder
+        if rec is None:
+            return
+        rec.stop()
+        if self.rec_bar is not None:
+            self.rec_bar.set_stopping()
+
+    def split_recording(self):
+        rec = self.recorder
+        if rec is None or rec.done.is_set():
+            return
+        rec.split()
+        logging.info("请求切换录屏分段 -> 第 %d 段", rec.segment_no + 1)
+
+    def _finish_recording(self):
+        rec = self.recorder
+        self.recorder = None
+        try:
+            if rec is not None:
+                self._notify_saved_segments(rec)
+        except Exception:
+            logging.exception("处理分段通知失败")
+        if self.rec_bar is not None:
+            try:
+                self.rec_bar.close()
+            except Exception:
+                logging.exception("关闭录屏控制条失败")
+            self.rec_bar = None
+        if self.rec_frame is not None:
+            try:
+                self.rec_frame.close()
+            except Exception:
+                logging.exception("关闭录屏边框失败")
+            self.rec_frame = None
+        if rec is None:
+            return
+        if rec.error:
+            logging.warning("录屏失败：%s", rec.error)
+            self._cursor_toast(f"录屏失败：{rec.error}")
+        elif rec.output_path:
+            logging.info("录屏已保存 %s frames=%s segments=%s",
+                         rec.output_path, rec.last_segment_frames, rec.segment_no)
+            name = Path(rec.output_path).name
+            extra = f"，共 {rec.segment_no} 段" if rec.segment_no > 1 else ""
+            self._cursor_toast(
+                f"录屏已保存（{rec.last_segment_frames} 帧{extra}）：{name}")
+        else:
+            n_seg = len(rec.saved_segments)
+            logging.info("录屏已保存（无最后一段输出），已保存分段=%s", n_seg)
+            self._cursor_toast(f"录屏已保存（共 {n_seg} 段）")
+
     def create_pin(self, rgb: bytes, w: int, h: int, x: int, y: int, png: bytes | None = None):
         if png is None:
             png = rgb_to_png(rgb, w, h)
@@ -6359,6 +9117,12 @@ class App:
         if self._shutdown_done:
             return
         self._shutdown_done = True
+        if self.settings_dialog is not None:
+            try:
+                self.settings_dialog.close()
+            except Exception:
+                pass
+            self.settings_dialog = None
         job = getattr(self, "_shot_job", None)
         if job is not None:
             try:
@@ -6370,6 +9134,45 @@ class App:
             self._unbind_shot_esc()
         except Exception:
             logging.exception("释放截图快捷键失败")
+        job = getattr(self, "_rec_job", None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except tk.TclError:
+                pass
+            self._rec_job = None
+        if self.rec_select is not None:
+            try:
+                self.rec_select.close()
+            except Exception:
+                logging.exception("关闭录屏选区失败")
+            self.rec_select = None
+        if self.rec_countdown is not None:
+            try:
+                self.rec_countdown.cancel()
+            except Exception:
+                logging.exception("关闭录屏倒计时失败")
+            self.rec_countdown = None
+        rec = self.recorder
+        if rec is not None:
+            try:
+                rec.stop()
+                rec.join(timeout=4.0)
+            except Exception:
+                logging.exception("停止录屏失败")
+            self.recorder = None
+        if self.rec_bar is not None:
+            try:
+                self.rec_bar.close()
+            except Exception:
+                logging.exception("关闭录屏控制条失败")
+            self.rec_bar = None
+        if self.rec_frame is not None:
+            try:
+                self.rec_frame.close()
+            except Exception:
+                logging.exception("关闭录屏边框失败")
+            self.rec_frame = None
         ov = self.overlay
         self.overlay = None
         if ov is not None:
@@ -6414,7 +9217,7 @@ class App:
 # 组件自检
 # ==========================================================================
 def selftest() -> int:
-    global RECENT_PATH
+    global RECENT_PATH, SETTINGS_PATH
     # 1) PNG 编码 + Tk 解码
     w, h = 64, 40
     buf = bytearray(w * h * 3)
@@ -6703,6 +9506,133 @@ def selftest() -> int:
         user32.DestroyIcon.argtypes = [c_void]
         user32.DestroyIcon(him)
     print("[10] 托盘图标 ICO 生成 / 加载 OK")
+
+    # 11) 录屏引擎：GDI 抓屏 -> Media Foundation H.264/MP4，含暂停/继续、分段与临时文件改名
+    with tempfile.TemporaryDirectory() as td5:
+        x0, y0, vw, vh = virtual_screen()
+        rw, rh = min(320, vw), min(200, vh)
+        out = Path(td5) / "selftest_rec.mp4"
+        rec = ScreenRecorder(x0, y0, rw, rh, out, fps=15, bitrate=500_000)
+        rec.start()
+        time.sleep(0.25)
+        rec.pause()
+        time.sleep(0.15)
+        rec.resume()
+        time.sleep(0.25)
+        rec.split()
+        time.sleep(0.35)
+        rec.stop()
+        rec.join(timeout=12.0)
+        assert not rec.is_alive(), "录屏线程未结束"
+        assert rec.error is None, f"录屏自检失败：{rec.error}"
+        assert rec.segment_no >= 2 and len(rec.saved_segments) >= 1, "分段录制未生成第一段"
+        assert rec.output_path and Path(rec.output_path).exists(), f"最后分段未保存：{rec.output_path}"
+        for p in [Path(rec.saved_segments[0]["path"]), Path(rec.output_path)]:
+            data = p.read_bytes()
+            assert len(data) > 500 and data[4:8] == b"ftyp", f"MP4 文件异常 {p} len={len(data)}"
+            assert not p.with_name(p.stem + ".tmp.mp4").exists(), "临时文件未改名"
+        assert rec.frames >= 5, f"录制帧数过少：{rec.frames}"
+        print(f"[11] 录屏引擎 OK：{rw}x{rh} H.264 MP4，{rec.frames} 帧 / {rec.segment_no} 段（暂停/继续/分段正常）")
+
+    # 12) 音频采集格式转换 + AAC 音轨编码（合成 PCM，不依赖真实声卡）
+    fc = _PcmConverter(2, 48000, 32, True, 8)
+    raw_f = array.array("f", [0.25] * (480 * 2)).tobytes()
+    pcm = fc.feed(raw_f, 480)
+    assert len(pcm) == 480 * 4, f"float32 转换长度异常 {len(pcm)}"
+    vals = array.array("h")
+    vals.frombytes(pcm[:8])
+    assert abs(vals[0] - 8192) <= 2, f"float32 转换数值异常 {vals[0]}"
+    fc2 = _PcmConverter(1, 44100, 16, False, 2)
+    raw_i = array.array("h", [1000] * 441).tobytes()
+    pcm2 = fc2.feed(raw_i, 441)
+    assert len(pcm2) % 4 == 0 and 475 * 4 <= len(pcm2) <= 481 * 4, f"44.1k 单声道重采样长度异常 {len(pcm2)}"
+    assert _mix_pcm(pcm, pcm)
+    with tempfile.TemporaryDirectory() as td6:
+        out_a = Path(td6) / "aac_test.mp4"
+        _hr_check(ole32.CoInitializeEx(None, 2), "selftest CoInitializeEx")
+        mf_started = False
+        try:
+            _hr_check(mfplat.MFStartup(MF_VERSION, MFSTARTUP_FULL), "selftest MFStartup")
+            mf_started = True
+            mrec = _MfRecorder(out_a, 64, 48, fps=10, bitrate=200_000, audio=True)
+            mrec.open()
+            frame64 = bytes([30, 60, 90, 255]) * (64 * 48)
+            for i in range(10):
+                mrec.write(frame64, i / 10.0, 1 / 10.0)
+                chunk = (array.array("h", [2000, -2000] * 960)).tobytes()
+                mrec.write_audio(chunk, i * 0.02, 960)
+            mrec.close()
+        finally:
+            if mf_started:
+                mfplat.MFShutdown()
+            ole32.CoUninitialize()
+        data = out_a.read_bytes()
+        assert len(data) > 500 and data[4:8] == b"ftyp", "AAC MP4 文件异常"
+        assert b"mp4a" in data and b"avc1" in data, "AAC MP4 缺少音轨或视频轨"
+        aac_size = len(data)
+    live_msg = "live loopback 未检测（自检不做）"
+    co_live = False
+    try:
+        hr_co = ole32.CoInitializeEx(None, 2)
+        co_live = hr_co in (0, 1)
+        cap = _WasapiCapture(True).open()
+        try:
+            time.sleep(0.12)
+            live = cap.read_pcm()
+            assert len(live) % 4 == 0 and len(live) > 0, f"loopback 采集异常 {len(live)}"
+            live_msg = f"live loopback {len(live) // 4} 帧"
+        finally:
+            cap.close()
+    except Exception as e:
+        live_msg = f"live loopback 跳过（{e}）"
+    finally:
+        if co_live:
+            ole32.CoUninitialize()
+    print(f"[12] 音频转换 / AAC 音轨 OK：合成 MP4 {aac_size} 字节，{live_msg}")
+
+    # 13) 摄像头画中画合成 + 摄像头枚举容错
+    bg = bytearray(320 * 200 * 4)
+    cam_frame = (bytes([0, 0, 255, 255]) * (64 * 48), 64, 48, time.perf_counter())
+    scaler = _BgraScaler()
+    try:
+        ok = _composite_pip(bg, 320, 200, cam_frame, scaler)
+        assert ok, "摄像头画中画合成失败"
+        idx = (150 * 320 + 260) * 4
+        assert bg[idx + 2] > 200 and bg[idx] < 40, f"画中画颜色异常 {tuple(bg[idx:idx+4])}"
+        bidx = (116 * 320 + 210) * 4
+        assert bg[bidx] > 200 and bg[bidx + 1] > 200, f"画中画边框缺失 {tuple(bg[bidx:bidx+4])}"
+    finally:
+        scaler.close()
+    cam = CameraCapture()
+    cam.start()
+    cam.join(timeout=1.0)
+    if cam.is_alive():
+        cam.stop()
+        cam.join(timeout=1.5)
+    assert not cam.is_alive(), "摄像头采集线程未及时退出"
+    print(f"[13] 摄像头画中画 OK：合成/缩放正常，枚举检查={'有设备' if cam.available else '未检测到设备（已优雅跳过）'}")
+
+    # 14) 快捷键解析与设置保存/加载
+    assert parse_hotkey_text("F1") == (0, VK_F1)
+    assert parse_hotkey_text("Ctrl+Alt+S") == (MOD_CONTROL | MOD_ALT, ord("S"))
+    assert parse_hotkey_text("A") is None and parse_hotkey_text("bad+key") is None
+    m, v = parse_hotkey_text("Ctrl+Shift+F6")
+    assert hotkey_text(m, v) == "Ctrl+Shift+F6"
+    hp = build_hotkey_prefs({"hotkey_shot": "Ctrl+Alt+P", "hotkey_rec": "F6"})
+    assert hp[0][1][0] == (MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, ord("P"))
+    assert hp[2][1][0] == (MOD_NOREPEAT, 0x75)
+    old_settings_path = SETTINGS_PATH
+    with tempfile.TemporaryDirectory() as td7:
+        SETTINGS_PATH = Path(td7) / "settings.json"
+        test_settings = {
+            "hotkey_shot": "Ctrl+Alt+P", "hotkey_rec": "F6",
+            "audio_system": False, "audio_mic": True, "camera_pip": False,
+        }
+        assert save_settings(test_settings)
+        loaded = load_settings()
+        assert loaded == test_settings, (loaded, test_settings)
+    SETTINGS_PATH = old_settings_path
+    print("[14] 热键解析 / 设置持久化 OK")
     print("SELFTEST PASS")
     return 0
 
@@ -6717,7 +9647,7 @@ def main() -> int:
         return selftest()
 
     action = None
-    for a in ("--shot", "--find", "--quit"):
+    for a in ("--shot", "--find", "--record", "--settings", "--quit"):
         if a in args:
             action = a
 
@@ -6738,6 +9668,10 @@ def main() -> int:
             signal_event(EV_QUIT)
         elif action == "--shot":
             signal_event(EV_SHOT)
+        elif action == "--record":
+            signal_event(EV_REC)
+        elif action == "--settings":
+            signal_event(EV_SETTINGS)
         else:
             signal_event(EV_SHOW)
         return 0
